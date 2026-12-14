@@ -8,7 +8,12 @@ import { resolveTransport } from './transport.mjs';
 import { installationIdentity, assertDevelopmentHome } from './development.mjs';
 
 const entry = fileURLToPath(new URL('./command.mjs', import.meta.url));
-const quote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+function hookCommandLine(args) {
+  // Codex invokes the Windows hook with PowerShell. A quoted executable
+  // needs the call operator, and literal apostrophes are doubled.
+  if (process.platform === 'win32') return '& ' + args.map(value => "'" + value.replaceAll("'", "''") + "'").join(' ');
+  return args.map(value => "'" + value.replaceAll("'", "'\"'\"'") + "'").join(' ');
+}
 
 // A local plugin deliberately points to the installed checkout and Node
 // executable. This avoids copying node_modules into Codex's plugin cache.
@@ -45,7 +50,7 @@ export async function preparePlugin(home, { transport, root, node = process.exec
     ...connection, startup_timeout_sec: 20,
   } } });
   {
-    const hookCommand = [hookNode, entry, 'delegation-hook', '--home', home, ...(development ? ['--development'] : [])].map(quote).join(' ');
+    const hookCommand = hookCommandLine([hookNode, entry, 'delegation-hook', '--home', home, ...(development ? ['--development'] : [])]);
     await book.atomic(join(plugin, 'hooks', 'hooks.json'), { description: 'Each user message reads the user-owned automatic delegation switch. Never dispatches work or changes permissions itself.',
       hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: hookCommand, timeout: 5 }] }] },
     });

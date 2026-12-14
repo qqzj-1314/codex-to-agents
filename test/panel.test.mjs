@@ -658,7 +658,7 @@ test('plugin package points at working runtime and hook quotes task paths safely
   assert.equal(board.http_headers_helper, undefined);
   const hook = JSON.parse(await readFile(join(plugin.plugin, 'hooks/hooks.json'))).hooks.UserPromptSubmit[0].hooks[0];
   const { stdout } = process.platform === 'win32'
-    ? await run(process.execPath, [entry, 'delegation-hook', '--home', home], { input: '' })
+    ? await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', hook.command], { input: '{}' })
     : await run('/bin/sh', ['-c', hook.command], { input: '' });
   assert.match(JSON.parse(stdout).hookSpecificOutput.additionalContext, /当前为关闭/);
   const catalog = JSON.parse(await readFile(join(plugin.root, '.agents/plugins/marketplace.json')));

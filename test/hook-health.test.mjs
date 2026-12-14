@@ -5,7 +5,28 @@ import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { inspectHooks, hookHealth } from '../src/hook-health.mjs';
+import { inspectHooks, hookHealth, probeConfiguredHook } from '../src/hook-health.mjs';
+
+test('only a missing Store CLI retries with the active Codex package and the same plugin scope', async () => {
+  const old = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_1.2.3.4_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe';
+  const current = old.replace('1.2.3.4', '2.0.0.0');
+  const options = { pluginId: 'agents-workbench-dev@codex-to-agents-dev-local', signal: new AbortController().signal };
+  const calls = [];
+  const missing = Object.assign(new Error('gone'), { code: 'ENOENT' });
+  const deps = { platform: 'win32', locate: async signal => { assert.equal(signal, options.signal);return current; },
+    probe: async (file, cwd, received) => {
+      calls.push(file);assert.equal(cwd, '/home');assert.equal(received, options);
+      if (file !== current) throw missing;
+      return { status: 'modified' };
+    } };
+  assert.deepEqual(await probeConfiguredHook(old, '/home', options, deps), { status: 'modified' });
+  assert.deepEqual(calls, [old, current]);
+  for (const [command, overrides] of [['C:\\custom\\codex.exe', {}], [old, { platform: 'linux' }],
+    [old, { probe: async () => { throw new Error('timeout'); } }]]) {
+    await assert.rejects(probeConfiguredHook(command, '/home', options, { ...deps, ...overrides,
+      locate: async () => assert.fail('unexpected fallback') }), /gone|timeout/);
+  }
+});
 
 function nativeFixture(response) {
   const requests = [];let killed = false;
