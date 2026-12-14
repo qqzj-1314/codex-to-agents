@@ -22,11 +22,11 @@ async function writeJson(home, file, value) {
   } finally { await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
 }
 
-async function readSettings(home) {
+async function readSettings(home, defaultEnabled = true) {
   const value = await readJson(join(home, SETTINGS));
-  // An absent file means the user has never chosen. Default to enabled, but
-  // never rewrite the missing file: an explicit saved false must stay false.
-  if (value === undefined) return { enabled: true };
+  // An absent file means the user has never chosen. Never rewrite the missing
+  // file: an explicit saved false must stay false.
+  if (value === undefined) return { enabled: defaultEnabled };
   if (!value || typeof value.enabled !== 'boolean' || Object.keys(value).length !== 1) throw new Error('Invalid usage setting.');
   return value;
 }
@@ -42,9 +42,9 @@ async function readState(home) {
 
 // Snapshots never create an ID or send a request. The installation ID stays
 // local: it is absent from the board, model tools and read-only monitor.
-export async function usageStatus(home) {
+export async function usageStatus(home, { defaultEnabled = true } = {}) {
   try {
-    const setting = await readSettings(home);
+    const setting = await readSettings(home, defaultEnabled);
     const state = await readState(home);
     return { enabled: setting.enabled, last_sent_day: state?.last_sent_day ?? null };
   } catch { return { enabled: false, last_sent_day: null, error: '统计配置无法读取，当前不发送统计。' }; }
@@ -61,12 +61,12 @@ export async function saveUsageSetting(home, enabled) {
 // before sending so restart or failure cannot produce a retry storm.
 export function createUsageReporter(home, { fetchImpl = globalThis.fetch, now = Date.now,
   version = async () => JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version,
-  timeoutMs = 2500 } = {}) {
+  timeoutMs = 2500, defaultEnabled = true } = {}) {
   let running;let aborter;let attemptedDay;let closed = false;
 
   async function report(signal) {
     const day = new Date(now()).toISOString().slice(0, 10);
-    if (attemptedDay === day || !(await readSettings(home)).enabled || signal.aborted) return;
+    if (attemptedDay === day || !(await readSettings(home, defaultEnabled)).enabled || signal.aborted) return;
     const previous = await readState(home);
     if (previous?.last_attempt_day === day) { attemptedDay = day;return; }
     const pluginVersion = await version();
@@ -77,7 +77,7 @@ export function createUsageReporter(home, { fetchImpl = globalThis.fetch, now = 
     attemptedDay = day;
     // Opt-out may arrive during disk I/O. Recheck consent before sending, and
     // let the shared controller abort a request already in flight.
-    if (signal.aborted || !(await readSettings(home)).enabled) return;
+    if (signal.aborted || !(await readSettings(home, defaultEnabled)).enabled) return;
     const response = await fetchImpl(USAGE_ENDPOINT, {
       method: 'POST', redirect: 'error', signal,
       headers: { 'Content-Type': 'application/json' },

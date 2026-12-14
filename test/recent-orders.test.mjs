@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
@@ -18,6 +19,7 @@ async function probe(mode) {
     import { join } from 'node:path';
     import { tmpdir } from 'node:os';
     import { spawnSync } from 'node:child_process';
+    import { pathToFileURL } from 'node:url';
     import { setTimeout as delay } from 'node:timers/promises';
     const root = ${JSON.stringify(root)};
     const require = createRequire(join(root, 'package.json'));
@@ -36,13 +38,13 @@ async function probe(mode) {
       return nativeRead(file, ...args);
     };
     syncBuiltinESMExports();
-    const { OrderBook } = await import(join(root, 'src/orders.mjs'));
-    const { createMcp } = await import(join(root, 'src/mcp.mjs'));
-    const { startBackend } = await import(join(root, 'src/backend.mjs'));
-    const { backendAuth } = await import(join(root, 'src/backend-control.mjs'));
-    const { Client } = await import(require.resolve('@modelcontextprotocol/sdk/client/index.js'));
-    const { InMemoryTransport } = await import(require.resolve('@modelcontextprotocol/sdk/inMemory.js'));
-    const { StreamableHTTPClientTransport } = await import(require.resolve('@modelcontextprotocol/sdk/client/streamableHttp.js'));
+    const { OrderBook } = await import(pathToFileURL(join(root, 'src/orders.mjs')).href);
+    const { createMcp } = await import(pathToFileURL(join(root, 'src/mcp.mjs')).href);
+    const { startBackend } = await import(pathToFileURL(join(root, 'src/backend.mjs')).href);
+    const { backendAuth } = await import(pathToFileURL(join(root, 'src/backend-control.mjs')).href);
+    const { Client } = await import(pathToFileURL(require.resolve('@modelcontextprotocol/sdk/client/index.js')).href);
+    const { InMemoryTransport } = await import(pathToFileURL(require.resolve('@modelcontextprotocol/sdk/inMemory.js')).href);
+    const { StreamableHTTPClientTransport } = await import(pathToFileURL(require.resolve('@modelcontextprotocol/sdk/client/streamableHttp.js')).href);
     home = await fsp.mkdtemp(join(tmpdir(), 'cta-recent-'));
     await fsp.writeFile(join(home, 'usage-settings.json'), '{"enabled":false}\\n');
     const book = new OrderBook(home);await book.open();
@@ -126,7 +128,7 @@ for (const mode of ['standalone', 'backend']) {
 }
 
 test('a failed recent-index open can retry and closing a reader prevents new acquisitions', async t => {
-  const home = await mkdtemp('/tmp/cta-recent-retry-');
+  const home = await tempDirectory('cta-recent-retry-');
   const reader = createRecentOrderReader(home);
   t.after(async () => { await reader.close();await rm(home, { recursive: true, force: true }); });
   await writeFile(join(home, 'requests'), 'not a directory');

@@ -1,7 +1,7 @@
 // MCP Apps 2026-01-26. Only the embedding host can resolve calls. The panel
 // reads data and saves user-selected preferences through app-only MCP tools.
 (() => {
-  const pending = new Map();const onClose = [];let nextId = 1;let closed = false;
+  const pending = new Map();const onClose = [];let nextId = 1;let closed = false;let hostContext = {};
   const send = message => window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
   function call(method, params) {
     if (closed) return Promise.reject(new Error('看板已关闭'));
@@ -26,6 +26,7 @@
     } else if (message.id !== undefined && message.method) {
       send({ id: message.id, error: { code: -32601, message: 'Method not supported' } });
     } else if (message.method === 'ui/notifications/host-context-changed') {
+      hostContext = { ...hostContext, ...(message.params ?? {}) };
       const theme = message.params?.theme;
       if (['light', 'dark'].includes(theme)) document.documentElement.style.colorScheme = theme;
     }
@@ -33,16 +34,17 @@
   const ready = (async () => {
     if (window.parent === window) throw new Error('请从 Codex 左侧的 Agents 看板入口打开');
     const host = await call('ui/initialize', {
-      appInfo: { name: 'codex-to-agents-board', version: '0.1.0' },
+      appInfo: { name: window.agentsAppName ?? 'codex-to-agents-board', version: '0.1.0' },
       appCapabilities: { availableDisplayModes: ['fullscreen'] }, protocolVersion: '2026-01-26',
     });
     if (host.protocolVersion !== '2026-01-26') throw new Error('Codex 看板协议版本不兼容');
-    if (['light', 'dark'].includes(host.hostContext?.theme)) document.documentElement.style.colorScheme = host.hostContext.theme;
+    hostContext = host.hostContext ?? {};
+    if (['light', 'dark'].includes(hostContext.theme)) document.documentElement.style.colorScheme = hostContext.theme;
     send({ method: 'ui/notifications/initialized', params: {} });
   })();
   // Start handling rejection immediately; individual requests still report it.
   ready.catch(() => {});
-  window.agentsHost = { onClose(callback) { if (closed) callback();else onClose.push(callback); }, async call(name, args = {}) {
+  window.agentsHost = { ready, get hostContext() { return hostContext; }, onClose(callback) { if (closed) callback();else onClose.push(callback); }, async call(name, args = {}) {
     await ready;
     const response = await call('tools/call', { name, arguments: args });
     if (response.isError) throw new Error(response.content?.[0]?.text ?? '看板请求失败');

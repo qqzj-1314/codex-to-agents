@@ -8,7 +8,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import {
   createQoderFixture,
   DEFAULT_QODER_MODELS,
@@ -48,7 +48,7 @@ test('--version reports the real Qoder CLI version and records the invocation', 
   assert.equal(result.code, 0);
   assert.equal(result.stdout, `${QODER_FIXTURE_VERSION}\n`);
   assert.equal(result.stderr, '');
-  assert.equal(fixture.executable.startsWith('/'), true);
+  assert.equal(isAbsolute(fixture.executable), true);
   assert.equal(existsSync(fixture.executable), true);
   const records = await fixture.invocations();
   assert.equal(records.length, 1);
@@ -139,11 +139,14 @@ test('--list-models hang mode stays silent for a long time and can be signalled 
   assert.equal(handle.stdout(), '');
   handle.kill('SIGTERM');
   const { code, signal } = await handle.exited;
-  assert.equal(signal, null);
-  assert.equal(code, 143);
+  if (process.platform === 'win32') {
+    assert.equal(signal, 'SIGTERM');assert.equal(code, null);
+  } else {
+    assert.equal(signal, null);assert.equal(code, 143);
+    const settledInvocation = (await fixture.invocations())[0];
+    assert.equal(settledInvocation.exit_code, 143);
+  }
   assert.equal(handle.stdout(), '');
-  const settledInvocation = (await fixture.invocations())[0];
-  assert.equal(settledInvocation.exit_code, 143);
 });
 
 test('--list-models not_logged_in mode reports the exact login hint with exit code 1', async t => {
@@ -366,8 +369,11 @@ test('signal_after_result ends a successful stream by signal', async t => {
   const fixture = await createQoderFixture(t);
   await fixture.setControl({ signal_after_result: 'SIGTERM' });
   const result = await fixture.run(STREAM_ARGS, { stdin: 'x' });
-  assert.equal(result.code, null);
-  assert.equal(result.signal, 'SIGTERM');
+  if (process.platform === 'win32') {
+    assert.equal(result.code, 1);assert.equal(result.signal, null);
+  } else {
+    assert.equal(result.code, null);assert.equal(result.signal, 'SIGTERM');
+  }
   assert.equal(parseJsonLines(result.stdout).at(-1).subtype, 'success');
 });
 
@@ -418,11 +424,14 @@ test('a running print session can be cancelled with SIGINT and exits 130', async
 
   handle.kill('SIGINT');
   const { code, signal } = await handle.exited;
-  assert.equal(signal, null);
-  assert.equal(code, 130);
-  const [recorded] = await fixture.invocations();
-  assert.equal(recorded.exit_code, 130);
-  assert.equal(recorded.signal, 'SIGINT');
+  if (process.platform === 'win32') {
+    assert.equal(signal, 'SIGINT');assert.equal(code, null);
+  } else {
+    assert.equal(signal, null);assert.equal(code, 130);
+    const [recorded] = await fixture.invocations();
+    assert.equal(recorded.exit_code, 130);
+    assert.equal(recorded.signal, 'SIGINT');
+  }
 });
 
 test('unknown or invented flags are rejected with exit code 42 before touching state', async t => {

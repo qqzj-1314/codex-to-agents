@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { access, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { MAX_DOC_BYTES, SddWorkspace, readSddState, runSddAction } from '../src/sdd-workspace.mjs';
 
 const call = (home, action) => runSddAction(home, action);
@@ -386,7 +386,7 @@ test('task documents are plain Markdown with versioned reads, atomic saves, and 
   const read = await doc(home, workspaceId, 'read_task', { project_id: projectId, task_id: taskId });
   assert.equal(read.content, task.content);
   assert.equal(read.revision, task.revision);
-  assert.ok(read.path.startsWith('/'));
+  assert.ok(isAbsolute(read.path));
   assert.equal(read.task.path, read.path);
   assert.deepEqual(read.content, await readFile(read.path, 'utf8'));
 

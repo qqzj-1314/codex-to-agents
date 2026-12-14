@@ -9,9 +9,10 @@ import { hookHealth } from './hook-health.mjs';
 import { createUsageReporter } from './usage.mjs';
 import { settingsSnapshot } from './settings-snapshot.mjs';
 import { createRecentOrderReader } from './recent-orders.mjs';
+import { assertDevelopmentHome } from './development.mjs';
 
-export async function startBackend(home, { usageOptions } = {}) {
-  home = resolve(home);
+export async function startBackend(home, { usageOptions, qoderOptions, development = false, legacyHome } = {}) {
+  home = development ? assertDevelopmentHome(home, { legacyHome }) : resolve(home);
   const headers = await backendAuth(home);
   const lock = join(home, 'backend.lock');const instance = randomUUID();
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -26,21 +27,21 @@ export async function startBackend(home, { usageOptions } = {}) {
     }
   }
   const hermesWorker = lazyHermes(home, { onError: error => console.error(error.message) });
-  const qoderWorker = lazyQoder(home, { onError: error => console.error(error.message) });
+  const qoderWorker = lazyQoder(home, { ...qoderOptions, onError: error => console.error(error.message) });
   const recentOrders = createRecentOrderReader(home);
   const previous = await readJson(join(home, 'backend.json'));
   let address;let closing;
   let cache;let cacheAt = 0;let reading;let readingGeneration;let generation = 0;
   const invalidate = () => { cache = null;cacheAt = 0;generation++; };
-  const activation = hookHealth(home, { onChange: invalidate });
-  const usage = createUsageReporter(home, usageOptions);
+  const activation = hookHealth(home, { development, onChange: invalidate });
+  const usage = createUsageReporter(home, { defaultEnabled: !development, ...usageOptions });
   const snapshot = async () => {
     if (cache && Date.now() - cacheAt < 1000) return cache;
     if (reading && readingGeneration === generation) return reading;
     const startedGeneration = generation;
     const pending = (async () => {
       // Settings keep no link to work-order history: no index, no order files.
-      const value = await settingsSnapshot(home);
+      const value = await settingsSnapshot(home, { development });
       value.service.hermes_loaded = hermesWorker.state.loaded;
       value.service.qoder_loaded = qoderWorker.state.loaded;
       value.activation = activation.snapshot();
@@ -65,7 +66,7 @@ export async function startBackend(home, { usageOptions } = {}) {
     try {
       if (path === '/health' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-          pid: process.pid, home, instance,
+          pid: process.pid, home, instance, development,
           hermes_loaded: hermesWorker.state.loaded, qoder_loaded: qoderWorker.state.loaded,
           external_owner_pid: hermesWorker.state.external_owner_pid,
           qoder_external_owner_pid: qoderWorker.state.external_owner_pid,
@@ -77,10 +78,10 @@ export async function startBackend(home, { usageOptions } = {}) {
       if (!['/mcp', '/board'].includes(path)) { res.writeHead(404).end();return; }
       if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST' }).end();return; }
       if (path === '/mcp') void usage.activity();
-      const [{ createMcp }, { StreamableHTTPServerTransport }] = await Promise.all([
+      const [{ createMcp, MCP_LIMITS }, { StreamableHTTPServerTransport }] = await Promise.all([
         import('./mcp.mjs'), import('@modelcontextprotocol/sdk/server/streamableHttp.js'),
       ]);
-      const mcp = await createMcp(home, { panelOnly: path === '/board', snapshot, recentOrders, onSettings: invalidate,
+      const mcp = await createMcp(home, { panelOnly: path === '/board', development, snapshot, recentOrders, onSettings: invalidate,
         onPanel: () => { void usage.activity();return activation.check(); },
         onUsage: enabled => { usage.settingsChanged(enabled);invalidate(); },
         onRuntime: async executor => {
@@ -89,7 +90,7 @@ export async function startBackend(home, { usageOptions } = {}) {
           if (executor !== 'dsh') invalidate();
         },
         onOrder: () => { invalidate();void hermesWorker.check();void qoderWorker.check(); } });
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: MCP_LIMITS.maxRequestBodySize });
       res.on('close', () => { void transport.close();void mcp.close(); });
       await mcp.connect(transport);await transport.handleRequest(req, res);
     } catch (error) {

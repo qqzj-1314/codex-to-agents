@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -7,7 +8,7 @@ import { OrderBook } from '../src/orders.mjs';
 import { Consumer } from '../src/worker.mjs';
 
 async function environment(t) {
-  const home = await mkdtemp('/tmp/cw-test-');
+  const home = await tempDirectory('cw-test-');
   const opened = [];
   const sent = [];
   const operations = [];
@@ -39,7 +40,8 @@ test('offline submission is durable, atomic and idempotent across independent pr
   assert.equal(result[0].status, 'queued');assert.equal((await f.book.runtime()).online, false);
   assert.equal((await another.list()).length, 1);
   await assert.rejects(another.submit('work_submit', { ...input, goal: 'different' }), /different work/);
-  assert.equal((await stat(join(f.home, 'requests', `${id}.json`))).mode & 0o777, 0o600);
+  const mode = (await stat(join(f.home, 'requests', `${id}.json`))).mode;
+  assert.equal(mode & (process.platform === 'win32' ? 0o600 : 0o777), 0o600);
 });
 
 test('consumer admits work, tracks native completion, and never redispatches completed orders', async t => {
@@ -129,7 +131,7 @@ test('desktop management uses the same work-order lifecycle and rejected operati
 });
 
 test('malformed order IDs are rejected with parameter and remedy before any request is saved', async t => {
-  const home = await mkdtemp('/tmp/cw-test-id-');
+  const home = await tempDirectory('cw-test-id-');
   const book = new OrderBook(home);
   t.after(async () => rm(home, { recursive: true, force: true }));
   for (const order_id of ['my-task', 'cw-12345678-1234-4234-8234-123456789abc', 'not-a-uuid']) {

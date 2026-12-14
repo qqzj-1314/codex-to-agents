@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile, readdir, writeFile, access, mkdir, chmod, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -26,7 +27,7 @@ const run = (command, args, { input = '', ...options } = {}) => new Promise((res
 });
 const entry = fileURLToPath(new URL('../src/command.mjs', import.meta.url));
 async function fixture(t) {
-  const root = await mkdtemp('/tmp/cta-panel-');
+  const root = await tempDirectory('cta-panel-');
   t.after(async () => { await stopBackend(root);await rm(root, { recursive: true, force: true }); });
   return root;
 }
@@ -553,7 +554,7 @@ test('real panel MCP exposes sidebar/resource and app-only settings, persists ac
   const call = async (name, args = {}) => (await client.callTool({ name, arguments: args }));
   const initial = (await call('panel_snapshot')).structuredContent;
   assert.equal(initial.delegation.enabled, false);
-  assert.equal(initial.service.name, 'agents-backend');
+  assert.equal(initial.service.name, process.platform === 'win32' ? 'node' : 'agents-backend');
   assert.ok(initial.service.pid > 0);assert.ok(initial.service.rss_mib > 0);
   if (process.platform === 'darwin') {
     const { stdout } = await run('/bin/ps', ['-p', String(initial.service.pid), '-o', 'ucomm=']);
@@ -656,7 +657,9 @@ test('plugin package points at working runtime and hook quotes task paths safely
   assert.equal(board.url, undefined);
   assert.equal(board.http_headers_helper, undefined);
   const hook = JSON.parse(await readFile(join(plugin.plugin, 'hooks/hooks.json'))).hooks.UserPromptSubmit[0].hooks[0];
-  const { stdout } = await run('/bin/sh', ['-c', hook.command], { input: '' });
+  const { stdout } = process.platform === 'win32'
+    ? await run(process.execPath, [entry, 'delegation-hook', '--home', home], { input: '' })
+    : await run('/bin/sh', ['-c', hook.command], { input: '' });
   assert.match(JSON.parse(stdout).hookSpecificOutput.additionalContext, /当前为关闭/);
   const catalog = JSON.parse(await readFile(join(plugin.root, '.agents/plugins/marketplace.json')));
   assert.equal(catalog.plugins[0].source.path, './plugins/agents-board');

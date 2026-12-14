@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { namedNode, processName } from './processes.mjs';
 import { parseTransport, resolveTransport, saveTransport } from './transport.mjs';
+import { assertDevelopmentHome, DEVELOPMENT_HOME, installationIdentity } from './development.mjs';
 
 const begin = '# BEGIN CODEX TO AGENTS';
 const end = '# END CODEX TO AGENTS';
@@ -60,23 +61,27 @@ async function backup(home, files) {
 }
 
 export function codex(args, executable) {
-  const result = spawnSync(executable ?? 'codex', args, { encoding: 'utf8' });
+  const javascript = typeof executable === 'string' && /\.[cm]?js$/i.test(executable);
+  const command = javascript ? process.execPath : executable ?? 'codex';
+  const result = spawnSync(command, [...(javascript ? [executable] : []), ...args], { encoding: 'utf8' });
   if (result.error) throw result.error;
   if (result.status) throw new Error((result.stderr || result.stdout).trim());
 }
 
-export async function registerMcp(home, executable, transport) {
+export async function registerMcp(home, executable, transport, { development = false } = {}) {
   const selected = await resolveTransport(home, transport);
+  const identity = installationIdentity(development);
   const { connectionConfig } = await import('./backend-control.mjs');
-  const connection = await connectionConfig(home, selected, '/mcp');
+  const connection = await connectionConfig(home, selected, '/mcp', { development });
   if (selected === 'stdio') {
-    codex(['mcp', 'add', 'codex-to-agents', '--', connection.command, ...connection.args], executable);
+    codex(['mcp', 'add', identity.dispatchMcp, '--', connection.command, ...connection.args], executable);
   } else {
-    codex(['mcp', 'add', 'codex-to-agents', '--url', connection.url], executable);
+    codex(['mcp', 'add', identity.dispatchMcp, '--url', connection.url], executable);
   }
   const path = join(process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'config.toml');
   const text = await readFile(path, 'utf8');
-  const header = /^\[mcp_servers\.(?:codex-to-agents|"codex-to-agents")\]\r?$/m;
+  const escaped = identity.dispatchMcp.replaceAll('-', '\\-');
+  const header = new RegExp(`^\\[mcp_servers\\.(?:${escaped}|"${escaped}")\\]\\r?$`, 'm');
   if (!header.test(text)) throw new Error('Codex did not save the shared MCP configuration.');
   if (selected === 'http') {
     await writeFile(path, text.replace(header, match => `${match}\nhttp_headers_helper = ${JSON.stringify(connection.http_headers_helper)}`), { mode: 0o600 });
@@ -84,10 +89,10 @@ export async function registerMcp(home, executable, transport) {
   return { transport: selected };
 }
 
-const boardSync = transport => ({
+const boardSync = (transport, development = false) => ({
   transport,
   board_sync_required: true,
-  board_sync_hint: `运行 node src/command.mjs plugin-install 让现有 Agents 看板同步为 ${transport} 传输。`,
+  board_sync_hint: `运行 node src/command.mjs ${development ? 'plugin-install-dev' : 'plugin-install'} 让${development ? '开发版协作台' : '现有 Agents 看板'}同步为 ${transport} 传输。`,
 });
 
 async function readSettings(home) {
@@ -108,7 +113,7 @@ async function hermesSettings(options) {
 // official local locations and PATH are searched in order.
 export async function qoderSettings(options) {
   const { resolveExecutable } = await import('./qoder-cli.mjs');
-  const resolved = await resolveExecutable({ executable: options['qoder-executable'] });
+  const resolved = await resolveExecutable({ executable: options['qoder-executable'], run: options.runCli });
   return {
     executable: resolved.executable, version: resolved.version,
     defaultDirectory: resolve(options.directory ?? join(options.home, 'workspace')),
@@ -119,7 +124,7 @@ export async function prepareDshExtension() {
   // A self-contained copy: every relative import of these modules must resolve
   // inside this directory (executors.mjs is imported by worker/orders, and
   // worker-delivery.mjs is imported by worker for the delivery convention).
-  const names = ['extension.mjs', 'desktop.mjs', 'worker.mjs', 'orders.mjs', 'executors.mjs', 'order-cache.mjs', 'worker-delivery.mjs'];
+  const names = ['extension.mjs', 'desktop.mjs', 'worker.mjs', 'orders.mjs', 'executors.mjs', 'order-cache.mjs', 'order-events.mjs', 'task-verification.mjs', 'worker-delivery.mjs'];
   const sources = await Promise.all(names.map(name => readFile(new URL(name, import.meta.url))));
   const hash = createHash('sha256');
   sources.forEach((source, index) => { hash.update(names[index]);hash.update(source); });
@@ -132,7 +137,8 @@ export async function prepareDshExtension() {
 export async function install(options, { register = registerMcp } = {}) {
   const { OrderBook } = await import('./orders.mjs');
   const { isExecutor, EXECUTORS } = await import('./executors.mjs');
-  const home = resolve(options.home);
+  const home = options.development ? assertDevelopmentHome(options.home) : resolve(options.home);
+  const identity = installationIdentity(options.development);
   // Resolve before creating any directories so a bad or damaged transport
   // preference cannot leave a half-changed install behind.
   const transport = options.action === 'disable' ? null : await resolveTransport(home, options.transport);
@@ -140,13 +146,13 @@ export async function install(options, { register = registerMcp } = {}) {
   const previous = await readSettings(home);
   if (options.executor && !isExecutor(options.executor)) throw new Error(`executor must be one of ${EXECUTORS.join(', ')}.`);
   if (options.executor === 'qoder') {
-    const saved = await backup(home, { 'codex.toml': join(homedir(), '.codex/config.toml'), 'settings.json': join(home, 'settings.json') });
+    const saved = options.development ? null : await backup(home, { 'codex.toml': join(homedir(), '.codex/config.toml'), 'settings.json': join(home, 'settings.json') });
     const settings = { ...previous };
     if (options.action === 'disable') delete settings.qoder;
     else {
       settings.qoder = await qoderSettings({ ...options, home });
       await mkdir(settings.qoder.defaultDirectory, { recursive: true });
-      await register(home, options.codex, transport);
+      await register(home, options.codex, transport, { development: options.development });
     }
     await book.atomic(join(home, 'settings.json'), settings);
     // Commit the preference only after every installer step succeeded. The
@@ -156,25 +162,25 @@ export async function install(options, { register = registerMcp } = {}) {
     const dsh = await book.runtime();
     return { executor: 'qoder', configured: options.action !== 'disable', backup: saved,
       ...(settings.qoder ? { executable: settings.qoder.executable, version: settings.qoder.version } : {}),
-      ...(options.action === 'disable' ? {} : boardSync(transport)),
-      mcp: 'codex-to-agents', restart_mcp_required: true, login_required: options.action !== 'disable',
+      ...(options.action === 'disable' ? {} : boardSync(transport, options.development)),
+      mcp: identity.dispatchMcp, restart_mcp_required: true, login_required: options.action !== 'disable',
       dsh_reload_required: Boolean(dsh.snapshot?.active && dsh.snapshot.protocol !== 2), order_history_retained: true };
   }
   if (options.executor === 'hermes') {
-    const saved = await backup(home, { 'codex.toml': join(homedir(), '.codex/config.toml'), 'settings.json': join(home, 'settings.json') });
+    const saved = options.development ? null : await backup(home, { 'codex.toml': join(homedir(), '.codex/config.toml'), 'settings.json': join(home, 'settings.json') });
     const settings = { ...previous };
     if (options.action === 'disable') delete settings.hermes;
     else {
       settings.hermes = await hermesSettings({ ...options, home });
       await mkdir(settings.hermes.defaultDirectory, { recursive: true });
-      await register(home, options.codex, transport);
+      await register(home, options.codex, transport, { development: options.development });
     }
     await book.atomic(join(home, 'settings.json'), settings);
     if (options.action !== 'disable' && options.transport !== undefined) await saveTransport(home, transport);
     const dsh = await book.runtime();
     return { executor: 'hermes', configured: options.action !== 'disable', backup: saved,
-      ...(options.action === 'disable' ? {} : boardSync(transport)),
-      mcp: 'codex-to-agents', restart_mcp_required: true, dsh_reload_required: Boolean(dsh.snapshot?.active && dsh.snapshot.protocol !== 2),
+      ...(options.action === 'disable' ? {} : boardSync(transport, options.development)),
+      mcp: identity.dispatchMcp, restart_mcp_required: true, dsh_reload_required: Boolean(dsh.snapshot?.active && dsh.snapshot.protocol !== 2),
       order_history_retained: true };
   }
   const profileName = options.profile ?? 'desktop';
@@ -182,10 +188,10 @@ export async function install(options, { register = registerMcp } = {}) {
   const profile = join(options.dshHome ?? join(homedir(), '.dsh'), 'profiles', profileName, 'cordis.patch.yml');
   const original = await readFile(profile, 'utf8');
   const codexConfig = join(homedir(), '.codex/config.toml');
-  const saved = await backup(home, { 'profile.yml': profile, 'codex.toml': codexConfig, 'settings.json': join(home, 'settings.json') });
+  const saved = options.development ? null : await backup(home, { 'profile.yml': profile, 'codex.toml': codexConfig, 'settings.json': join(home, 'settings.json') });
   if (options.action === 'disable') {
     await writeFile(profile, stripExtension(original));
-    if (!previous.hermes) codex(['mcp', 'remove', 'codex-to-agents'], options.codex);
+    if (!previous.hermes) codex(['mcp', 'remove', identity.dispatchMcp], options.codex);
     return { disabled: true, backup: saved, order_history_retained: true };
   }
   const providers = options.provider?.split(',').map(item => item.trim());
@@ -197,38 +203,54 @@ export async function install(options, { register = registerMcp } = {}) {
   // imports when Cordis reloads the plugin in an already-running desktop.
   const module = await prepareDshExtension();
   const next = stripExtension(original).trimEnd() + '\n\n' + extensionBlock(settings, module);
-  await register(home, options.codex, transport);
+  await register(home, options.codex, transport, { development: options.development });
   await writeFile(join(home, 'settings.json'), JSON.stringify(settings, null, 2), { mode: 0o600 });
   await writeFile(profile, next);
   if (options.transport !== undefined) await saveTransport(home, transport);
-  return { configured: true, profile, home, mcp: 'codex-to-agents', backup: saved, ...boardSync(transport) };
+  return { configured: true, profile, home, mcp: identity.dispatchMcp, backup: saved, ...boardSync(transport, options.development) };
 }
 
 export async function pluginInstall(options, { root, register = registerMcp, runCodex = codex } = {}) {
   const [{ OrderBook }, { preparePlugin }] = await Promise.all([import('./orders.mjs'), import('./plugin.mjs')]);
-  const home = resolve(options.home);
+  const development = options.development === true;
+  const home = development ? assertDevelopmentHome(options.home) : resolve(options.home);
+  const identity = installationIdentity(development);
   const transport = await resolveTransport(home, options.transport);
   const book = new OrderBook(home);await book.open();
-  const saved = await backup(home, { 'codex.toml': join(homedir(), '.codex/config.toml') });
+  const saved = development ? null : await backup(home, { 'codex.toml': join(homedir(), '.codex/config.toml') });
   // Refresh the dispatch entry before touching the board manifest, so a failed
   // registration does not leave the installed board pointing at a new
   // transport while the saved preference (and model entry) stay old.
-  await register(home, options.codex, transport);
-  const plugin = await preparePlugin(home, { transport, ...(root ? { root } : {}) });
+  await register(home, options.codex, transport, { development });
+  const plugin = await preparePlugin(home, { transport, development, ...(root ? { root } : {}) });
   await runCodex(['plugin', 'marketplace', 'add', plugin.root], options.codex);
   await runCodex(['plugin', 'add', plugin.selector], options.codex);
-  await book.atomic(join(home, 'plugin-installation.json'), { codex: options.codex ?? 'codex' });
+  await book.atomic(join(home, 'plugin-installation.json'), { codex: options.codex ?? 'codex', identity: identity.plugin });
   // Persist the explicit choice last: a failed MCP registration or plugin
   // install must not silently switch the transport used by later reinstall and
   // update commands. preparePlugin/register already received the selected value.
   if (options.transport !== undefined) await saveTransport(home, transport);
   return { installed: true, ...plugin, backup: saved, restart_codex_required: true,
-    hook_trust_required: true, automatic_delegation: 'unchanged; off when not configured' };
+    hook_trust_required: true, automatic_delegation: 'unchanged; off when not configured',
+    mcp: identity.dispatchMcp, ...(development ? { auto_update: false, telemetry_default: false } : {}) };
+}
+
+export async function pluginPreview(options, { root } = {}) {
+  const [{ OrderBook }, { preparePlugin }] = await Promise.all([import('./orders.mjs'), import('./plugin.mjs')]);
+  const home = assertDevelopmentHome(options.home);
+  const transport = await resolveTransport(home, options.transport);
+  const book = new OrderBook(home);await book.open();
+  const plugin = await preparePlugin(home, { transport, development: true, ...(root ? { root } : {}) });
+  return {
+    preview: true, installed: false, home, ...plugin,
+    install_command: [process.execPath, entry, 'plugin-install-dev', '--home', home, '--transport', transport],
+    global_changes: 'none', original_installation: 'untouched', manual_trial: false,
+  };
 }
 
 export async function main(args = process.argv.slice(2)) {
   const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
-    home: { type: 'string', default: join(homedir(), '.codex-to-agents') }, provider: { type: 'string' },
+    home: { type: 'string' }, provider: { type: 'string' }, development: { type: 'boolean' },
     directory: { type: 'string' }, profile: { type: 'string' }, 'dsh-home': { type: 'string' }, codex: { type: 'string' },
     executor: { type: 'string' }, 'hermes-url': { type: 'string' }, 'hermes-token-env': { type: 'string' },
     'qoder-executable': { type: 'string' },
@@ -238,6 +260,10 @@ export async function main(args = process.argv.slice(2)) {
   } });
   parseTransport(values.transport);
   const [command] = positionals;
+  values.development = values.development === true || ['plugin-preview-dev', 'plugin-install-dev'].includes(command);
+  values.home = values.development
+    ? assertDevelopmentHome(values.home ?? DEVELOPMENT_HOME)
+    : resolve(values.home ?? join(homedir(), '.codex-to-agents'));
   process.title = processName(command, values);
   if (command === 'serve') {
     const home = resolve(values.home);
@@ -246,26 +272,28 @@ export async function main(args = process.argv.slice(2)) {
       await book.atomic(join(home, 'settings.json'), { ...await readSettings(home), hermes: await hermesSettings({ ...values, home }) });
     }
     const { bridgeStdio } = await import('./backend-control.mjs');
-    await bridgeStdio(home, { panelOnly: values['panel-only'] });
+    await bridgeStdio(home, { panelOnly: values['panel-only'], development: values.development });
   } else if (command === 'backend-run') {
     const { startBackend } = await import('./backend.mjs');
     let backend;
-    try { backend = await startBackend(resolve(values.home)); }
+    try { backend = await startBackend(resolve(values.home), { development: values.development }); }
     catch (error) { if (error.code === 'BACKEND_BUSY') return;throw error; }
     for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, async () => { await backend.close();process.exit(0); });
   } else if (command === 'backend-headers') {
     const { ensureBackend, backendAuth } = await import('./backend-control.mjs');
-    const home = resolve(values.home);await ensureBackend(home);console.log(JSON.stringify(await backendAuth(home)));
+    const home = resolve(values.home);await ensureBackend(home, { development: values.development });console.log(JSON.stringify(await backendAuth(home)));
   } else if (command === 'backend') {
     const { ensureBackend, stopBackend, backendStatus } = await import('./backend-control.mjs');
     const home = resolve(values.home);const action = positionals[1] ?? 'status';
     if (!['start', 'stop', 'restart', 'status'].includes(action)) throw new Error('backend expects start, stop, restart or status.');
-    if (['stop', 'restart'].includes(action)) await stopBackend(home);
-    console.log(JSON.stringify(['start', 'restart'].includes(action) ? await ensureBackend(home) : await backendStatus(home), null, 2));
+    if (['stop', 'restart'].includes(action)) await stopBackend(home, { development: values.development });
+    console.log(JSON.stringify(['start', 'restart'].includes(action) ? await ensureBackend(home, { development: values.development }) : await backendStatus(home, { development: values.development }), null, 2));
   } else if (command === 'delegation-hook') {
     const { runDelegationHook } = await import('./delegation.mjs');
-    await runDelegationHook(resolve(values.home));
-  } else if (command === 'plugin-install') {
+    await runDelegationHook(resolve(values.home), process.stdin, process.stdout, { development: values.development });
+  } else if (command === 'plugin-preview-dev') {
+    console.log(JSON.stringify(await pluginPreview(values), null, 2));
+  } else if (['plugin-install', 'plugin-install-dev'].includes(command)) {
     console.log(JSON.stringify(await pluginInstall(values), null, 2));
   } else if (command === 'worker') {
     if (values.executor === 'qoder') {
@@ -306,7 +334,7 @@ export async function main(args = process.argv.slice(2)) {
     const { OrderBook } = await import('./orders.mjs');
     const book = new OrderBook(resolve(values.home));await book.open();
     console.log(JSON.stringify({ ...await book.runtimes(), orders: (await book.list()).length }, null, 2));
-  } else console.log('Commands: serve | plugin-install | backend start|stop|restart|status | enable --provider PROVIDER | enable --executor hermes | enable --executor qoder | disable [--executor hermes|qoder] | worker --executor hermes|qoder | status | monitor\nTransport: --transport stdio|http (default stdio; an explicit choice is saved and reused by plugin-install and updates)\nHermes: --hermes-url http://127.0.0.1:9120 --hermes-token-env VARIABLE\nQoder: enable --executor qoder [--qoder-executable /absolute/path/to/qodercli] [--directory DIR]\nMonitor: --web --port 18862 | --once | --json | --interval 1000 --limit 30\nOptions: --home DIR --directory DIR --profile desktop --dsh-home DIR --codex EXECUTABLE');
+  } else console.log('Commands: serve | plugin-install | plugin-preview-dev | plugin-install-dev | backend start|stop|restart|status | enable --provider PROVIDER | enable --executor hermes | enable --executor qoder | disable [--executor hermes|qoder] | worker --executor hermes|qoder | status | monitor\nTransport: --transport stdio|http (default stdio; an explicit choice is saved and reused by plugin-install and updates)\nHermes: --hermes-url http://127.0.0.1:9120 --hermes-token-env VARIABLE\nQoder: enable --executor qoder [--qoder-executable /absolute/path/to/qodercli] [--directory DIR]\nMonitor: --web --port 18862 | --once | --json | --interval 1000 --limit 30\nOptions: --home DIR --directory DIR --profile desktop --dsh-home DIR --codex EXECUTABLE --development');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === entry) {

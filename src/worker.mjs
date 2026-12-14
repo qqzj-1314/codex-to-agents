@@ -1,10 +1,15 @@
 import { readFile, unlink, writeFile, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { OrderBook, TERMINAL } from './orders.mjs';
 import { isExecutor, leaseFile } from './executors.mjs';
 import { acquireOrderIndex, releaseOrderIndex } from './order-cache.mjs';
 import { withDeliveryGuidance } from './worker-delivery.mjs';
+
+const OBSERVED_FIELDS = ['status', 'progress', 'error', 'output', 'event_version', 'route', 'native_model', 'reported_model', 'directory', 'permission'];
+const observationChanged = (current, change) => OBSERVED_FIELDS.some(field =>
+  (field === 'status' || field === 'progress' || field in change) && !isDeepStrictEqual(current[field], change[field]));
 
 async function lease(home, executor) {
   const file = join(home, leaseFile(executor));
@@ -193,14 +198,14 @@ export class Consumer {
       if (TERMINAL.has(state.status)) continue;
       const order = await this.book.request(state.order_id);
       if (!order) continue;
-      if (['executing', 'uncertain'].includes(state.status)) {
+      if (['executing', 'cancelling', 'uncertain'].includes(state.status)) {
         if (state.conversation_id) {
           // The shared index stores no progress text, so compare against the
           // saved state; otherwise every tick would rewrite an unchanged order.
           const current = await this.book.state(state.order_id) ?? state;
           try {
             const change = await this.desktop.progress(order, current);
-            if (change.status !== current.status || change.progress !== current.progress) {
+            if (observationChanged(current, change)) {
               await this.book.transition(order.id, change.status, change);
             }
           } catch (error) {

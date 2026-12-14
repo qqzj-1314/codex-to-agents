@@ -2,11 +2,17 @@ import { z } from 'zod';
 import { randomUUID, createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, writeFile, rename, link, unlink, chmod } from 'node:fs/promises';
 import { join, isAbsolute } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { EXECUTORS, isExecutor, runtimeFile, executorLabel } from './executors.mjs';
-import { TERMINAL, notifyOrderChanged } from './order-cache.mjs';
+import { TERMINAL, notifyOrderChanged, acquireOrderIndex, releaseOrderIndex } from './order-cache.mjs';
+import { mergeOrderEvents } from './order-events.mjs';
+import { completionSnapshot } from './task-verification.mjs';
 
 const nonempty = z.string().trim().min(1);
 const executor = z.enum(EXECUTORS).optional();
+export const sourceSchema = z.object({
+  chat_id: nonempty.max(200), turn_id: nonempty.max(200).optional(),
+}).strict();
 
 // Shared by every MCP registration that accepts a work-order UUID. MCP clients
 // validate arguments before our handlers run, so the parameter description and
@@ -22,11 +28,37 @@ const orderId = optionalUuid(ORDER_ID_DESCRIPTION, ORDER_ID_ERROR);
 const targetOrder = optionalUuid(TARGET_ORDER_DESCRIPTION, TARGET_ORDER_ERROR);
 export const inspectOrderId = optionalUuid(INSPECT_ORDER_ID_DESCRIPTION, INSPECT_ORDER_ID_ERROR);
 
+export const workSubmitSchema = z.object({ order_id: orderId, executor, goal: nonempty.max(50000), directory: nonempty.max(4096).optional(), workspace_id: nonempty.optional(), title: nonempty.max(100).optional(), provider: nonempty.max(200).optional(), model: nonempty.max(200).optional(), effort: nonempty.max(100).optional(), source: sourceSchema.optional() }).strict();
+const workSubmitRule = value => !(value.directory && value.workspace_id);
+export const modelWorkSubmitSchema = workSubmitSchema.omit({ source: true }).strict().refine(workSubmitRule, 'Choose directory or workspace_id.');
+// The development workbench lets a caller declare which chat its new order
+// belongs to. That label is the caller's own grouping claim, not host identity:
+// nothing here verifies it, the trusted host `_meta` still wins, and a wrong
+// value only misfiles the order it is declared on.
+export const declaredSourceWorkSubmitSchema = workSubmitSchema.refine(workSubmitRule, 'Choose directory or workspace_id.');
+export const DECLARED_SOURCE_NOTE = ' You may also declare source: {chat_id, turn_id} as a grouping label for your own chat; it is caller-declared, never verified, and a host-provided source in _meta takes precedence.';
+
+const WORK_SUBMIT_HEAD = 'Save a work order for an execution agent. ';
+const WORK_SUBMIT_TAIL = ' Returns an order ID immediately, even offline. Omit order_id and the server generates a UUID; if you supply it, generate a real UUID (for example with crypto.randomUUID()) before the first call and reuse that same order_id with identical arguments for an uncertain retry. Never use a task title, cw- conversation ID, or example placeholder.';
+const WORK_SUBMIT_TEXT = `${WORK_SUBMIT_HEAD}executor selects dsh (default), hermes or qoder.${WORK_SUBMIT_TAIL}`;
+// The development board saves a default executor and a pinned model, so an
+// omitted route there is not the DSH fallback: saying so in the tools/list
+// description is what keeps a model from re-pricing new work against a saved
+// choice it cannot see. Production keeps the dsh-default wording above.
+const WORK_SUBMIT_TEXT_DEVELOPMENT = `${WORK_SUBMIT_HEAD}executor selects dsh, hermes or qoder.`
+  + ' For genuinely new work, an omitted executor, provider, model or effort follows the default executor and pinned model saved at the top of this board;'
+  + ' an explicit choice on this request always wins, and a route pinned for one executor is never applied to another.'
+  + ' Retrying an already saved order_id returns that original order and its original route, even if the board defaults changed afterwards.'
+  + WORK_SUBMIT_TAIL;
+
+export function workSubmitDescription({ development = false } = {}) {
+  return development ? WORK_SUBMIT_TEXT_DEVELOPMENT : WORK_SUBMIT_TEXT;
+}
+
 export const definitions = {
   work_submit: {
-    text: 'Save a work order for an execution agent. executor selects dsh (default), hermes or qoder. Returns an order ID immediately, even offline. Omit order_id and the server generates a UUID; if you supply it, generate a real UUID (for example with crypto.randomUUID()) before the first call and reuse that same order_id with identical arguments for an uncertain retry. Never use a task title, cw- conversation ID, or example placeholder.',
-    schema: z.object({ order_id: orderId, executor, goal: nonempty.max(50000), directory: nonempty.optional(), workspace_id: nonempty.optional(), title: nonempty.max(100).optional(), provider: nonempty.optional(), model: nonempty.optional(), effort: nonempty.optional() }).strict()
-      .refine(v => !(v.directory && v.workspace_id), 'Choose directory or workspace_id.'),
+    text: WORK_SUBMIT_TEXT,
+    schema: workSubmitSchema.refine(workSubmitRule, 'Choose directory or workspace_id.'),
   },
   work_update: {
     text: 'Save a follow-up or cancellation. target_order inherits its executor; when addressing conversation_id select executor explicitly. Hermes interrupt delivers a steer acknowledgement; cancel requests interruption. Qoder supports append/cancel but not interrupt.',
@@ -83,11 +115,19 @@ export class OrderBook {
     try {
       await writeFile(temp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
       if (exclusive) await link(temp, path);
-      else await rename(temp, path);
+      else {
+        for (let attempt = 0; ; attempt++) {
+          try { await rename(temp, path);break; }
+          catch (error) {
+            if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(error.code) || attempt >= 49) throw error;
+            await delay(20);
+          }
+        }
+      }
     } finally { await unlink(temp).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
   }
 
-  async submit(kind, input) {
+  async submit(kind, input, { intent } = {}) {
     const definition = definitions[kind];
     if (!definition) throw new Error('Unknown work order kind.');
     const parsed = definition.schema.parse(input);
@@ -117,20 +157,44 @@ export class OrderBook {
       }
     }
     const id = order_id ?? randomUUID();
-    const request = { id, kind, payload, fingerprint: digest({ kind, payload }), created_at: new Date().toISOString() };
+    // The replay guard compares the caller's own request. When a submission
+    // resolved server-side defaults, `intent` keeps an uncertain retry idempotent
+    // even after those defaults changed, while the stored payload still records
+    // the route actually used for the original order.
+    const intentFingerprint = digest({ kind, intent });
+    const payloadFingerprint = digest({ kind, payload });
+    const request = { id, kind, payload, fingerprint: intent === undefined ? payloadFingerprint : intentFingerprint, created_at: new Date().toISOString() };
     await this.open();
     let reused = false;
     try { await this.atomic(join(this.requests, `${id}.json`), request, true); }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
       const existing = await this.request(id);
-      if (existing.fingerprint !== request.fingerprint) throw new Error('order_id is already bound to different work. Reuse the original arguments with this order_id, or generate a new UUID for different work.');
+      // Older records only ever carried the resolved-payload digest, so a retry
+      // of one of those keeps its original receipt instead of being refused as
+      // different work.
+      const bound = existing.fingerprint === request.fingerprint
+        || (intent !== undefined && existing.fingerprint === payloadFingerprint);
+      if (!bound) throw new Error('order_id is already bound to different work. Reuse the original arguments with this order_id, or generate a new UUID for different work.');
       reused = true;
     }
     // Same-process consumers update their index immediately; other processes
     // see the atomically renamed request file through their own watcher.
     if (!reused) notifyOrderChanged(this.home, { id, request, state: { status: 'queued' } });
+    if (!reused && kind === 'work_update' && payload.action === 'append' && payload.target_order) {
+      await this.invalidateVerificationForAppend(payload.target_order, id);
+    }
     return { order_id: id, reused, ...await this.inspect(id) };
+  }
+
+  async invalidateVerificationForAppend(targetId, appendId) {
+    const target = await this.inspect(targetId);
+    const at = new Date().toISOString();
+    await this.transition(targetId, target.status, {
+      verification: { status: 'unverified', reviewer: null, at, reason: 'append_submitted', append_order_id: appendId },
+      events: [{ event_id: `verification:append:${appendId}`, at, type: 'verification', status: 'unverified',
+        text: '新补充已保存，原人工核对不适用于后续新结果。' }],
+    });
   }
 
   request(id) { return readJson(join(this.requests, `${identifier(id)}.json`)); }
@@ -147,14 +211,62 @@ export class OrderBook {
   async transition(id, status, detail = {}) {
     const before = await this.inspect(id);
     const time = new Date().toISOString();
+    const merged = mergeOrderEvents(before.events, detail.events, {
+      eventSeq: before.event_seq, dropped: before.events_dropped, retired: before.retired_event_ids, status,
+      statusChanged: before.status !== status, at: time, progress: detail.progress ?? before.progress,
+    });
+    const update = { ...detail };delete update.events;
     const value = {
-      ...before, ...detail, status, updated_at: time,
-      events: [...before.events, { at: time, status }].slice(-40),
+      ...before, ...update, status, updated_at: time,
+      events: merged.events, event_seq: merged.eventSeq, events_dropped: merged.dropped,
+      retired_event_ids: merged.retired,
     };
     delete value.kind;delete value.created_at;
     await this.atomic(join(this.states, `${identifier(id)}.json`), value);
     notifyOrderChanged(this.home, { id, state: value });
     return value;
+  }
+
+  async verificationRecords(id) {
+    const root = await this.request(id);
+    if (!root || root.kind !== 'work_submit') throw new Error('目标任务不存在。');
+    const index = await acquireOrderIndex(this.home);
+    try {
+      await index.sync();
+      const related = index.all().filter(entry => entry.kind === 'work_update' && entry.target_order === id);
+      if (related.length > 100) throw new Error('相关补充超过 100 条，无法在有界读取内确认核对状态；请先整理任务历史。');
+      const records = [{ request: root, state: await this.state(id) ?? { status: 'queued', events: [] } }];
+      for (const entry of related) {
+        const request = await this.request(entry.order_id);
+        if (request) records.push({ request, state: await this.state(entry.order_id) ?? { status: 'queued', events: [] } });
+      }
+      return records;
+    } finally { await releaseOrderIndex(index); }
+  }
+
+  async setVerification(id, { verified, note, reviewer = 'user' }) {
+    let snapshot;let records;
+    if (verified) {
+      records = await this.verificationRecords(id);
+      snapshot = completionSnapshot(records);
+      if (!snapshot.completed) throw new Error('只有整个任务及最新补充都自报完成时才能标记核对；失败、运行中或不确定任务不能验收。');
+      const latest = completionSnapshot(await this.verificationRecords(id));
+      if (latest.version !== snapshot.version) throw new Error('任务或补充已变化，请重新读取后再核对。');
+    }
+    const at = new Date().toISOString();
+    const verification = verified
+      ? { status: 'verified', reviewer, at, result_version: snapshot.version,
+        update_versions: Object.fromEntries(records.slice(1).map(record => [record.request.id, {
+          status: record.state?.status ?? 'queued', updated_at: record.state?.updated_at ?? null,
+        }])), ...(note ? { note } : {}) }
+      : { status: 'unverified', reviewer, at, ...(note ? { note } : {}) };
+    const current = await this.inspect(id);
+    await this.transition(id, current.status, {
+      verification,
+      events: [{ event_id: `verification:${at}`, at, type: 'verification', status: verification.status,
+        text: verified ? '用户已标记人工核对当前结果版本；这不是执行端自报完成。' : '已撤销人工核对标记。', ...(note ? { summary: note } : {}) }],
+    });
+    return verification;
   }
 
   async list() {

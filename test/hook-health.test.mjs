@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
@@ -36,6 +37,24 @@ test('native hook inspection reports actual trust, modification and enabled stat
   }
 });
 
+test('development inspection never mistakes the trusted legacy hook for its own', async () => {
+  const pluginId = 'agents-workbench-dev@codex-to-agents-dev-local';
+  const fixture = nativeFixture({ result: { data: [{ errors: [], hooks: [nativeHook('trusted'),
+    { ...nativeHook('untrusted'), pluginId }] }] } });
+  assert.equal((await inspectHooks('codex', '/cwd', { ...fixture, pluginId })).status, 'untrusted');
+  const legacyOnly = nativeFixture({ result: { data: [{ errors: [], hooks: [nativeHook('trusted')] }] } });
+  assert.equal((await inspectHooks('codex', '/cwd', { ...legacyOnly, pluginId })).status, 'missing');
+});
+
+test('development health selects the development plugin identity', async t => {
+  const { home, codexHome } = await homeFixture(t);
+  await writeFile(join(home, 'plugin-installation.json'), JSON.stringify({ codex: 'codex' }));
+  const health = hookHealth(home, { development: true, codexHome, probe: async (_bin, _cwd, options) => {
+    assert.equal(options.pluginId, 'agents-workbench-dev@codex-to-agents-dev-local');return { status: 'untrusted' };
+  } });
+  t.after(() => health.close());await health.check();assert.equal(health.snapshot().status, 'untrusted');
+});
+
 test('a missing hook differs from inspection errors, malformed responses and timeout; every native process closes', async () => {
   const absent = nativeFixture({ result: { data: [{ errors: [], hooks: [] }] } });
   assert.equal((await inspectHooks('codex', '/cwd', absent)).status, 'missing');
@@ -49,7 +68,7 @@ test('a missing hook differs from inspection errors, malformed responses and tim
 });
 
 async function homeFixture(t) {
-  const home = await mkdtemp('/tmp/cta-hook-health-');t.after(() => rm(home, { recursive: true, force: true }));
+  const home = await tempDirectory('cta-hook-health-');t.after(() => rm(home, { recursive: true, force: true }));
   const codexHome = join(home, 'codex');await mkdir(codexHome);
   return { home, codexHome };
 }

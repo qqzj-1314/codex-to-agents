@@ -59,7 +59,7 @@ export function settingsView({ delegation, executors, now = Date.now() }) {
   };
 }
 
-export async function settingsSnapshot(home, { now = Date.now() } = {}) {
+export async function settingsSnapshot(home, { now = Date.now(), development = false } = {}) {
   const { delegation, executors, warnings } = await readExecutorRuntimes(home, now);
-  return { ...settingsView({ delegation, executors, now }), usage: await usageStatus(home), warnings };
+  return { ...settingsView({ delegation, executors, now }), usage: await usageStatus(home, { defaultEnabled: !development }), warnings };
 }

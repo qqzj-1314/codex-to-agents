@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
@@ -18,7 +19,7 @@ const ordersModule = pathToFileURL(fileURLToPath(new URL('../src/orders.mjs', im
 const root = fileURLToPath(new URL('../', import.meta.url));
 
 async function fixture(t) {
-  const home = await mkdtemp('/tmp/cta-observe-');
+  const home = await tempDirectory('cta-observe-');
   t.after(() => rm(home, { recursive: true, force: true }));
   const book = new OrderBook(home);await book.open();
   return { home, book };
@@ -331,6 +332,7 @@ test('work_wait drops its watchers on MCP disconnect and server close, reading o
     import { tmpdir } from 'node:os';
     import { setTimeout as delay } from 'node:timers/promises';
     import { randomUUID } from 'node:crypto';
+    import { pathToFileURL } from 'node:url';
     const root = ${JSON.stringify(root)};
     const require = createRequire(join(root, 'package.json'));
     const nativeWatch = fs.watch;
@@ -343,10 +345,10 @@ test('work_wait drops its watchers on MCP disconnect and server close, reading o
     };
     fsp.readFile = async (file, ...args) => { reads.push(String(file));return nativeRead(file, ...args); };
     syncBuiltinESMExports();
-    const { OrderBook } = await import(join(root, 'src/orders.mjs'));
-    const { createMcp } = await import(join(root, 'src/mcp.mjs'));
-    const { Client } = await import(require.resolve('@modelcontextprotocol/sdk/client/index.js'));
-    const { InMemoryTransport } = await import(require.resolve('@modelcontextprotocol/sdk/inMemory.js'));
+    const { OrderBook } = await import(pathToFileURL(join(root, 'src/orders.mjs')).href);
+    const { createMcp } = await import(pathToFileURL(join(root, 'src/mcp.mjs')).href);
+    const { Client } = await import(pathToFileURL(require.resolve('@modelcontextprotocol/sdk/client/index.js')).href);
+    const { InMemoryTransport } = await import(pathToFileURL(require.resolve('@modelcontextprotocol/sdk/inMemory.js')).href);
     const home = await fsp.mkdtemp(join(tmpdir(), 'cta-wait-cleanup-'));
     await fsp.writeFile(join(home, 'usage-settings.json'), '{"enabled":false}\\n');
     const book = new OrderBook(home);await book.open();

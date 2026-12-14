@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -11,7 +12,7 @@ import { DELIVERY_GUIDANCE, withDeliveryGuidance } from '../src/worker-delivery.
 const sha256 = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 async function environment(t) {
-  const home = await mkdtemp('/tmp/cta-delivery-');
+  const home = await tempDirectory('cta-delivery-');
   const book = new OrderBook(home);await book.open();
   const sent = [];
   const operations = [];

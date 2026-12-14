@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
@@ -8,13 +9,13 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { OrderBook } from '../src/orders.mjs';
 import { Consumer, startConsumer } from '../src/worker.mjs';
-import { acquireOrderIndex, releaseOrderIndex } from '../src/order-cache.mjs';
+import { acquireOrderIndex, releaseOrderIndex, OrderIndex } from '../src/order-cache.mjs';
 import { lazyExecutor } from '../src/executor-loader.mjs';
 
 const ordersModule = pathToFileURL(fileURLToPath(new URL('../src/orders.mjs', import.meta.url))).href;
 
 async function environment(t) {
-  const home = await mkdtemp('/tmp/cta-index-');
+  const home = await tempDirectory('cta-index-');
   const book = new OrderBook(home);await book.open();
   const sent = [];
   const operations = [];
@@ -169,9 +170,53 @@ test('rebuilt data directories are detected and watched again', async t => {
   await rm(join(f.home, 'requests.replaced'), { recursive: true, force: true });
 });
 
+// Both cases race close against an awaited directory stat inside openWatchers.
+// The finally block must close any surviving watcher: an assertion failure that
+// left live FSWatcher handles on a deleted home would keep the suite itself
+// spinning instead of reporting the failure.
+test('closing while openWatchers awaits a stat leaves no watcher on a closed index', async t => {
+  const f = await environment(t);
+  await f.book.submit('work_submit', { goal: 'watcher close race' });
+  const index = new OrderIndex(f.home);
+  await index.open();
+  try {
+    await index.sync();
+    assert.equal(index.watchers.size, 2, 'the opened index watches both order directories');
+    const reopening = index.openWatchers();
+    await index.close();
+    await reopening;
+    assert.equal(index.closed, true);
+    assert.equal(index.watchers.size, 0, 'a late stat completion must not re-create watchers');
+  } finally {
+    index.closeWatchers();
+    await index.close();
+  }
+});
+
+test('closing while a sync reads the disk leaves no watcher and ignores late file events', async t => {
+  const f = await environment(t);
+  await f.book.submit('work_submit', { goal: 'sync close race' });
+  const index = new OrderIndex(f.home);
+  await index.open();
+  try {
+    const syncing = index.sync();
+    await index.close();
+    await syncing;
+    assert.equal(index.closed, true);
+    assert.equal(index.watchers.size, 0);
+    const before = index.dirty.size;
+    index.onFileEvent(`${randomUUID()}.json`);
+    assert.equal(index.dirty.size, before, 'a retired watcher must not mark work dirty after close');
+    assert.equal(index.timer, null);
+  } finally {
+    index.closeWatchers();
+    await index.close();
+  }
+});
+
 test('different homes never share index entries or notifications', async t => {
   const f = await environment(t);
-  const otherHome = await mkdtemp('/tmp/cta-index-other-');
+  const otherHome = await tempDirectory('cta-index-other-');
   t.after(() => rm(otherHome, { recursive: true, force: true }));
   const index = await f.index();
   const other = new OrderBook(otherHome);await other.open();
@@ -234,7 +279,7 @@ test('polling slows down when no work is unfinished', async t => {
   await f.book.transition(order.order_id, 'executing', { conversation_id: 'cw-poll', progress: 'running' });
   const worker = await f.consumer({ activeInterval: 50, idleInterval: 800 });
   worker.start({ activeInterval: 50, idleInterval: 800 });
-  await delay(300);
+  await waitFor(() => f.counters.observe >= 3, 1000, 'active polling');
   const active = f.counters.observe;
   assert.ok(active >= 3, `expected active polling, saw ${active} passes`);
 
@@ -445,4 +490,9 @@ test('the runner recovers when the initial processing pass fails after opening',
     await worker.close();
     OrderBook.prototype.request = request;
   }
+});
+
+test('file-scoped fixtures leave no native watchers or child processes', async () => {
+  await delay(100);
+  assert.deepEqual(process.getActiveResourcesInfo().filter(type => ['FSWatcher', 'ChildProcess'].includes(type)), []);
 });

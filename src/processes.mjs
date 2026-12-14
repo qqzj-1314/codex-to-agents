@@ -2,17 +2,19 @@ import { mkdir, stat, link, copyFile, rename, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { processNames } from './development.mjs';
 
-export function processName(command, { 'panel-only': panelOnly } = {}) {
-  if (command === 'serve') return panelOnly ? 'agents-board' : 'agents-mcp';
-  return { 'backend-run': 'agents-backend', 'backend-headers': 'agents-hook', worker: 'agents-hermes', monitor: 'agents-monitor', 'delegation-hook': 'agents-hook' }[command] ?? 'agents-cli';
+export function processName(command, { 'panel-only': panelOnly, development = false } = {}) {
+  const names = processNames(development);
+  if (command === 'serve') return panelOnly ? names.board : names.mcp;
+  return { 'backend-run': names.backend, 'backend-headers': names.hook, worker: names.worker, monitor: names.monitor, 'delegation-hook': names.hook }[command] ?? names.cli;
 }
 
 // macOS Activity Monitor uses the executable name, which process.title alone
 // does not reliably change. Hard-link the same Node binary under a short name:
 // no extra supervisor process, no changes to the source binary or its modes.
 export async function namedNode(home, name, { node = process.execPath, platform = process.platform } = {}) {
-  if (!/^agents-[a-z]+$/.test(name)) throw new Error('Invalid service process name.');
+  if (!/^agents-(?:dev-)?[a-z]+$/.test(name)) throw new Error('Invalid service process name.');
   if (platform !== 'darwin') return node;
   const directory = join(resolve(home), 'bin');
   await mkdir(directory, { recursive: true, mode: 0o700 });

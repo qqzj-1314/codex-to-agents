@@ -4,6 +4,7 @@ let refreshModels = true;let revision = 0;let snapshot;let modelOptionsKey;let e
 let currentSetting = { enabled: false, executor: 'hermes' };
 let usageSetting = { enabled: false };let usageSaving = false;let usageRevision = 0;let usageSupported = false;
 const $ = id => document.getElementById(id);
+const development = window.agentsDevelopment === true;
 const EXECUTOR_NAMES = { hermes: 'Hermes', dsh: 'DSH', qoder: 'Qoder' };
 // Unknown executors keep their raw ID so a future backend addition stays visible
 // instead of being mislabelled as DSH.
@@ -181,7 +182,7 @@ function renderActivation() {
     ready: 'Hook 已信任。设置供已加载插件的会话在下一条消息使用；旧会话请先重新加载。',
     unknown: '未能确认 Hook 状态。开关已保存不代表派工已生效，请在 Codex CLI 的 /hooks 中检查。',
   };
-  $('activation-message').textContent = messages[status] ?? messages.unknown;
+  $('activation-message').textContent = (messages[status] ?? messages.unknown).replaceAll('Agents 看板', development ? 'Agents 协作台（开发版）' : 'Agents 看板');
   $('activation-message').className = 'activation-message' + (['ready', 'checking'].includes(status) ? '' : ' error');
 }
 
@@ -193,7 +194,7 @@ function renderUsage() {
   $('usage-message').textContent = usageSetting.error
     ?? (!window.agentsHost ? '请在 Codex 的 Agents 看板中设置统计开关。'
       : !usageSupported ? '当前后台尚未提供统计设置，请重启插件后台并重新打开看板。'
-      : !usageSetting.enabled ? '已关闭，不会发送后续统计；可随时重新开启。'
+      : !usageSetting.enabled ? `已关闭，不会发送后续统计；可随时重新开启。${development ? ' 开发版未保存选择时也是 OFF。' : ''}`
       : (usageSetting.last_sent_day ? `上次成功上报：${usageSetting.last_sent_day}（UTC）。` : '已开启，使用插件时上报。')
         + ' 每个 UTC 日最多尝试一次，失败当天不重试；可随时关闭，关闭后停止后续上报。');
 }
@@ -211,11 +212,13 @@ $('usage-switch').addEventListener('change', () => void saveUsageChoice($('usage
 
 function render(data, requestRevision, requestUsageRevision) {
   snapshot = data;
+  if (development) { window.__wbSnapshot = data;renderWorkbenchModels(data); }
   if (!saving && requestRevision === revision) {
     currentSetting = data.delegation;
     $('delegation-switch').checked = currentSetting.enabled;
     $('delegation-executor').value = currentSetting.executor;
-    $('delegation-switch').disabled = $('delegation-executor').disabled = !window.agentsHost;
+    $('delegation-switch').disabled = !window.agentsHost;
+    $('delegation-executor').disabled = !window.agentsHost;
     renderModels();
     renderPermission();
     if (currentSetting.error) {
@@ -268,7 +271,8 @@ async function saveSetting({ executorChanged = false } = {}) {
     saving = false;
     $('delegation-switch').checked = currentSetting.enabled;
     $('delegation-executor').value = currentSetting.executor;
-    $('delegation-switch').disabled = $('delegation-executor').disabled = stopped;
+    $('delegation-switch').disabled = stopped;
+    $('delegation-executor').disabled = stopped;
     renderModels();renderPermission();updateConnection();renderActivation();
     if (executorChanged) { refreshModels = true; }
     void refresh();
@@ -314,6 +318,13 @@ const UPDATE_SUMMARIES = {
 const updateWorking = () => ['checking', 'updating'].includes(updateStatus?.status);
 
 function renderUpdate() {
+  if (development) {
+    $('auto-update-switch').checked = false;$('auto-update-switch').disabled = true;
+    $('auto-update-state').textContent = '已禁用';
+    $('auto-update-message').textContent = '开发版禁用应用更新和自动更新；请在独立副本中手动修改并复核。';
+    for (const id of ['update-refresh', 'update-check', 'update-apply']) $(id).disabled = true;
+    return;
+  }
   const host = Boolean(window.agentsHost);
   const status = updateStatus?.status ?? 'idle';
   const message = updateStatus?.message || updateStatus?.blocked_reason || updateStatus?.reason || '';
@@ -441,7 +452,7 @@ async function refresh() {
     initialized = true;
     // Once per page lifetime, only after a successful visible connection. The
     // server shares the 24-hour claim and enforces the saved auto-update switch.
-    if (!updateReminderChecked && !updateBusy && !stopped && !document.hidden && inView && window.agentsHost) {
+    if (!development && !updateReminderChecked && !updateBusy && !stopped && !document.hidden && inView && window.agentsHost) {
       updateReminderChecked = true;
       void loadUpdate('check_daily');
     }

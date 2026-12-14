@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/pro
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 // Persistent index for executor receipts. Receipt JSON files remain the single
 // source of truth; this index only answers three questions without reading a
@@ -16,7 +17,13 @@ async function atomic(path, value) {
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
-    await rename(temp, path);
+    for (let attempt = 0; ; attempt++) {
+      try { await rename(temp, path);break; }
+      catch (error) {
+        if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(error.code) || attempt >= 49) throw error;
+        await delay(20);
+      }
+    }
   } finally {
     await unlink(temp).catch(error => { if (error.code !== 'ENOENT') throw error; });
   }

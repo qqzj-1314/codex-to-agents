@@ -24,8 +24,10 @@ import { spawn } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { existsSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { CONTROL_DEFAULTS, DEFAULT_MODELS, VERSION, sessionFileName } from './qoder-cli.mjs';
+import { runCli as nodeRunCli } from '../../src/qoder-cli.mjs';
 
 const fixturesDirectory = dirname(fileURLToPath(import.meta.url));
 
@@ -62,7 +64,7 @@ function makeMatcher(test) {
  * @param {import('node:test').TestContext | undefined} t node:test context used
  *   for automatic cleanup. Pass `undefined` and call `fixture.cleanup()`.
  * @param {object} [options]
- * @param {string} [options.tmpRoot='/tmp'] parent directory for the fixture.
+ * @param {string} [options.tmpRoot=os.tmpdir()] parent directory for the fixture.
  * @param {string} [options.prefix='cta-qoder-fixture-'] temp dir name prefix.
  * @param {object} [options.control={}] initial control file contents.
  * @param {Record<string,string>} [options.env={}] extra env exported by the wrapper.
@@ -71,7 +73,7 @@ function makeMatcher(test) {
  * @param {boolean} [options.keep] skip automatic cleanup registration.
  */
 export async function createQoderFixture(t, options = {}) {
-  const root = options.dir ?? await mkdtemp(join(options.tmpRoot ?? '/tmp', options.prefix ?? 'cta-qoder-fixture-'));
+  const root = options.dir ?? await mkdtemp(join(options.tmpRoot ?? tmpdir(), options.prefix ?? 'cta-qoder-fixture-'));
   const stateDir = join(root, 'state');
   const invocationsDir = join(stateDir, 'invocations');
   const sessionsDir = join(stateDir, 'sessions');
@@ -112,11 +114,25 @@ export async function createQoderFixture(t, options = {}) {
     child.stdin.on('error', () => {}); // stdout/stderr of a cancelled child may already be closed
     return child;
   };
+  const commandFor = args => process.platform === 'win32'
+    ? { command: nodePath, args: [QODER_CLI_PATH, ...args] }
+    : { command: executable, args };
+  const spawnExecutable = (_executable, args, spawnOptions = {}) => {
+    const selected = commandFor(args);
+    return trackChild(spawn(selected.command, selected.args, {
+      ...spawnOptions, env: { ...spawnOptions.env, ...wrapperEnv },
+    }));
+  };
+  const runCli = (_executable, args, runOptions = {}) => {
+    const selected = commandFor(args);
+    return nodeRunCli(selected.command, selected.args, { ...runOptions, env: { ...process.env, ...wrapperEnv } });
+  };
 
   /** Run the fixture to completion and collect its output. */
   async function run(args = [], runOptions = {}) {
     const { stdin = '', env = {}, timeoutMs = 10000 } = runOptions;
-    const child = trackChild(spawn(executable, args, spawnOptions(env)));
+    const selected = commandFor(args);
+    const child = trackChild(spawn(selected.command, selected.args, spawnOptions({ ...wrapperEnv, ...env })));
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -152,7 +168,8 @@ export async function createQoderFixture(t, options = {}) {
   /** Spawn the fixture and interact with the live child (cancellation, hangs). */
   function spawnCli(args = [], spawnOptionsArg = {}) {
     const { stdin, env = {} } = spawnOptionsArg;
-    const child = trackChild(spawn(executable, args, spawnOptions(env)));
+    const selected = commandFor(args);
+    const child = trackChild(spawn(selected.command, selected.args, spawnOptions({ ...wrapperEnv, ...env })));
     const state = { stdout: '', stderr: '', lines: [] };
     let pending = '';
     const waiters = new Set();
@@ -346,6 +363,8 @@ export async function createQoderFixture(t, options = {}) {
     sessions,
     readSession,
     run,
+    runCli,
+    spawnExecutable,
     spawn: spawnCli,
     cleanup
   };

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile, access, readFile, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -8,7 +9,7 @@ import { monitorSnapshot, renderTerminal, filterOrders } from '../src/monitor.mj
 import { monitorWeb } from '../src/monitor-web.mjs';
 
 async function fixture(t) {
-  const root = await mkdtemp('/tmp/cta-monitor-');
+  const root = await tempDirectory('cta-monitor-');
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = join(root, 'data');
   const book = new OrderBook(home);await book.open();
@@ -16,7 +17,7 @@ async function fixture(t) {
 }
 
 test('an absent data folder is an empty offline view and monitoring creates no files', async t => {
-  const root = await mkdtemp('/tmp/cta-empty-');t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await tempDirectory('cta-empty-');t.after(() => rm(root, { recursive: true, force: true }));
   const home = join(root, 'absent');
   const snapshot = await monitorSnapshot(home);
   assert.equal(snapshot.worker.online, false);assert.equal(snapshot.summary.total, 0);

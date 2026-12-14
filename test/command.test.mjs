@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, access } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -33,7 +34,7 @@ test('marker validation rejects ambiguous blocks and leaves unmarked patches int
 });
 
 test('DSH setup rejects mixing all-provider mode with explicit IDs without changing the profile', async t => {
-  const root = await mkdtemp('/tmp/cta-command-');
+  const root = await tempDirectory('cta-command-');
   t.after(() => rm(root, { recursive: true, force: true }));
   const profile = join(root, 'profiles/desktop');await mkdir(profile, { recursive: true });
   const path = join(profile, 'cordis.patch.yml');const original = '- id: user-plugin\n  config: {}\n';
@@ -75,7 +76,7 @@ test('the DSH runtime snapshot keeps the complete local import closure and still
 });
 
 test('Qoder enable verifies the executable, stores discovery results and keeps history on disable', async t => {
-  const root = await mkdtemp('/tmp/cta-qoder-command-');
+  const root = await tempDirectory('cta-qoder-command-');
   const previousHome = process.env.HOME;
   process.env.HOME = join(root, 'home');
   await mkdir(join(root, 'home', '.codex'), { recursive: true });
@@ -86,7 +87,7 @@ test('Qoder enable verifies the executable, stores discovery results and keeps h
   const register = async value => { registered.push(value); };
   const enabled = await install({
     home, executor: 'qoder', action: 'enable',
-    'qoder-executable': cli.executable, directory: join(root, 'work'),
+    'qoder-executable': cli.executable, directory: join(root, 'work'), runCli: cli.runCli,
   }, { register });
   assert.equal(enabled.configured, true);
   assert.equal(enabled.executor, 'qoder');
@@ -111,7 +112,7 @@ test('Qoder enable verifies the executable, stores discovery results and keeps h
 });
 
 test('Qoder enable rejects an unverified executable without writing settings', async t => {
-  const root = await mkdtemp('/tmp/cta-qoder-command-bad-');
+  const root = await tempDirectory('cta-qoder-command-bad-');
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = join(root, 'data');
   await assert.rejects(

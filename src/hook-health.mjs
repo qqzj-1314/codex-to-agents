@@ -4,12 +4,11 @@ import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { readJson } from './backend-control.mjs';
-
-const pluginId = 'agents-board@codex-to-agents-local';
+import { installationIdentity } from './development.mjs';
 
 // Only initialize and hooks/list are sent. Trust remains owned by Codex's hook
 // review flow; this process never starts a thread or changes configuration.
-export function inspectHooks(codex, cwd, { signal, timeout = 8000, launch = spawn } = {}) {
+export function inspectHooks(codex, cwd, { signal, timeout = 8000, launch = spawn, pluginId = installationIdentity(false).selector } = {}) {
   return new Promise((resolve, reject) => {
     const child = launch(codex, ['app-server'], { cwd, signal, stdio: ['pipe', 'pipe', 'ignore'] });
     const lines = createInterface({ input: child.stdout });let finished = false;
@@ -46,7 +45,7 @@ export function inspectHooks(codex, cwd, { signal, timeout = 8000, launch = spaw
 }
 
 export function hookHealth(home, { codexHome = process.env.CODEX_HOME ?? join(homedir(), '.codex'),
-  probe = inspectHooks, now = Date.now, interval = 60000, onChange = () => {} } = {}) {
+  development = false, probe = inspectHooks, now = Date.now, interval = 60000, onChange = () => {} } = {}) {
   let value = { status: 'checking', checked_at: null };let checkedAt;let signature;
   let pending;let closed = false;let controller;
   const installation = join(home, 'plugin-installation.json');
@@ -64,7 +63,9 @@ export function hookHealth(home, { codexHome = process.env.CODEX_HOME ?? join(ho
       const installed = await readJson(installation);
       if (closed) return;
       controller = new AbortController();
-      value = installed?.codex ? await probe(installed.codex, homedir(), { signal: controller.signal }) : { status: 'missing_installation' };
+      value = installed?.codex ? await probe(installed.codex, homedir(), {
+        signal: controller.signal, pluginId: installationIdentity(development).selector,
+      }) : { status: 'missing_installation' };
       value = { ...value, checked_at: new Date(now()).toISOString(), scope: 'global' };
       if (!closed) onChange();
     })().catch(() => {

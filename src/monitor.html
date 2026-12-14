@@ -119,6 +119,29 @@
     .update-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
     .update-actions .btn{flex:none}
 
+    .workbench-grid{display:grid;grid-template-columns:minmax(220px,1fr) minmax(0,2fr);gap:16px;margin-top:16px}
+    .wb-source-grid,.wb-submit-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:16px}
+    .wb-submit-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .wb-wide{grid-column:1/-1}
+    .wb-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:12px}
+    .wb-message{margin:10px 0 0;color:var(--muted);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+    .wb-message.error{color:var(--negative)}
+    .wb-list{display:grid;gap:8px;align-content:start;min-width:0}
+    .wb-task{display:grid;gap:4px;width:100%;padding:12px;text-align:left;border:1px solid var(--border);border-radius:var(--radius-control);background:var(--raised);color:var(--text);cursor:pointer}
+    .wb-task.active{border-color:var(--focus);background:var(--active)}
+    .wb-task-title{font-weight:600;overflow-wrap:anywhere}
+    .wb-task-meta,.wb-facts{color:var(--muted);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+    .wb-detail{display:grid;gap:12px;min-width:0;padding-left:16px;border-left:1px solid var(--rule)}
+    .wb-detail h3{margin:0;font-size:16px;overflow-wrap:anywhere}
+    .wb-facts{margin:0;white-space:pre-wrap}
+    .wb-output{max-height:240px;margin:0;padding:12px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--raised);border:1px solid var(--rule);border-radius:var(--radius-control);font:12px/1.6 var(--mono)}
+    .wb-events{display:grid;gap:8px;margin:0;padding:0;list-style:none}
+    .wb-event{padding:10px 12px;background:var(--raised);border:1px solid var(--rule);border-radius:var(--radius-control);overflow-wrap:anywhere}
+    .wb-event-meta{color:var(--muted);font-size:11px}
+    .wb-event-text{margin:4px 0 0;white-space:pre-wrap}
+    .wb-verified{color:var(--positive)}
+    .wb-uncertain{color:var(--negative)}
+
     .btn{display:inline-flex;align-items:center;justify-content:center;height:38px;padding:0 14px;border:1px solid var(--control);border-radius:var(--radius-control);background:var(--surface);color:var(--text);font:500 14px/1 var(--font);white-space:nowrap;cursor:pointer;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
     .btn:hover:not(:disabled){background:var(--hover);border-color:var(--control-hover)}
     .btn:active:not(:disabled){background:var(--active)}
@@ -136,6 +159,8 @@
 
     @media(max-width:820px){
       .settings-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+      .workbench-grid{grid-template-columns:1fr}
+      .wb-detail{padding:16px 0 0;border-left:0;border-top:1px solid var(--rule)}
     }
     @media(max-width:760px){
       main{padding:12px}
@@ -145,7 +170,7 @@
       .sdd>summary{padding:14px 16px}
     }
     @media(max-width:560px){
-      .settings-fields,.selector-grid,.update-facts{grid-template-columns:1fr}
+      .settings-fields,.selector-grid,.update-facts,.wb-source-grid,.wb-submit-grid{grid-template-columns:1fr}
       .workspace-form,.create-row{grid-template-columns:1fr}
       .update-actions .btn{flex:1 1 120px}
       .workspace-form .btn,.create-row .btn{justify-self:start;min-width:120px}
@@ -191,7 +216,7 @@
     <header class="app-header">
       <div class="brand">
         <svg class="brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="4.75" cy="10" r="2.5" stroke="currentColor" stroke-width="1.4"/><path d="M7.25 10h2.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="12.75" cy="10" r="2.5" stroke="currentColor" stroke-width="1.4"/><path d="M15.25 10h1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-        <h1>codex-to-agents</h1>
+        <h1 id="app-title">codex-to-agents</h1>
       </div>
       <div class="connection" role="status" aria-live="polite"><i id="online-dot" class="dot" aria-hidden="true"></i><span id="online-label">连接中</span></div>
     </header>
@@ -199,7 +224,7 @@
       <section class="settings" aria-label="派工设置">
         <div class="primary-row">
           <div class="primary-copy">
-            <h2><label for="delegation-switch">自动派工</label><span id="delegation-state" class="state-chip">已关闭</span></h2>
+            <h2><label for="delegation-switch"><span id="delegation-title-text">自动派工</span></label><span id="delegation-state" class="state-chip">已关闭</span></h2>
             <p class="settings-help">Codex 负责拆解与验收，所选 Agent 执行具体编程任务。</p>
           </div>
           <input id="delegation-switch" class="switch" type="checkbox" role="switch" aria-label="自动派工" disabled>
@@ -227,6 +252,60 @@
         <p id="model-help" class="model-help" role="status">正在读取可用模型…</p>
         <p id="activation-message" class="activation-message" role="status">正在检查自动派工 Hook…</p>
         <p id="delegation-message" class="setting-message" role="status">关闭不会取消已提交的任务。</p>
+      </section>
+      <section class="settings" id="workbench" aria-label="来源聊天任务协作台" hidden>
+        <div class="primary-row">
+          <div class="primary-copy"><h2>来源聊天任务</h2><p class="settings-help">默认只看明确绑定的来源聊天；不猜测“最新聊天”。手动提交、补充和停止均生成真实工作单。</p></div>
+          <span class="state-chip">开发版 · 任务协作</span>
+        </div>
+        <div class="wb-source-grid">
+          <div class="field"><label class="field-label" for="wb-filter">任务范围</label><div class="select-wrap"><select id="wb-filter"><option value="chat">所选来源聊天</option><option value="all">全部任务</option><option value="unlinked">未关联任务</option></select></div></div>
+          <div class="field"><label class="field-label" for="wb-chat-id">来源 chat_id</label><input id="wb-chat-id" type="text" maxlength="200" autocomplete="off" placeholder="宿主未提供时明确输入"></div>
+          <div class="field"><label class="field-label" for="wb-turn-id">可选 turn_id</label><input id="wb-turn-id" type="text" maxlength="200" autocomplete="off"></div>
+        </div>
+        <div class="wb-actions"><button id="wb-bind" class="btn" type="button">使用此来源</button><button id="wb-refresh" class="btn" type="button">刷新任务</button></div>
+        <p id="wb-source-help" class="wb-message" role="status">正在读取宿主来源；取不到时请明确绑定或切换范围。</p>
+        <details id="wb-submit" class="sub">
+          <summary>手动提交新任务（仅新任务使用单次模型）</summary>
+          <div class="sub-body">
+            <div class="wb-submit-grid">
+              <div class="field"><label class="field-label" for="wb-title">标题（可选）</label><input id="wb-title" type="text" maxlength="100"></div>
+              <div class="field"><label class="field-label" for="wb-directory">工作目录（绝对路径）</label><input id="wb-directory" type="text" maxlength="4096" autocomplete="off" spellcheck="false"></div>
+              <div class="field wb-wide"><label class="field-label" for="wb-goal">实际 goal / 原始要求</label><textarea id="wb-goal" rows="4" maxlength="50000" placeholder="写明任务、范围和验收条件"></textarea></div>
+              <div class="field"><label class="field-label" for="wb-executor">新任务执行端</label><div class="select-wrap"><select id="wb-executor"><option value="qoder">Qoder</option><option value="dsh">DSH</option><option value="hermes">Hermes</option></select></div></div>
+              <div class="field"><label class="field-label" for="wb-model">单次模型</label><div class="select-wrap"><select id="wb-model"><option value="">跟随上方默认模型</option></select></div></div>
+              <div class="field"><label class="field-label" for="wb-effort">单次思考强度</label><div class="select-wrap"><select id="wb-effort"><option value="">跟随模型默认</option></select></div></div>
+              <div class="field"><label class="field-label" for="wb-unlinked"><input id="wb-unlinked" type="checkbox"> 新任务不关联来源</label><p class="field-help">仅在明确勾选时忽略宿主来源。</p></div>
+            </div>
+            <p id="wb-model-help" class="field-help">单次选择只写入新工作单；已有任务与原会话不会被热切换。</p>
+            <div class="wb-actions"><button id="wb-submit-button" class="btn primary" type="button">保存并提交任务</button></div>
+            <p id="wb-submit-message" class="wb-message" role="status"></p>
+          </div>
+        </details>
+        <div class="workbench-grid">
+          <div>
+            <div id="wb-list" class="wb-list" aria-label="任务列表"></div>
+            <div class="wb-actions"><button id="wb-more" class="btn small" type="button" hidden>加载更多任务</button></div>
+          </div>
+          <div class="wb-detail">
+            <p id="wb-detail-empty" class="wb-message">选择任务后查看实际目标、模型、验证状态和有界事件时间线。</p>
+            <div id="wb-detail-content" hidden>
+              <h3 id="wb-detail-title"></h3>
+              <dl class="wb-facts" id="wb-detail-facts"></dl>
+              <div><strong>实际 goal</strong><pre id="wb-detail-goal" class="wb-output"></pre></div>
+              <div><strong>输出摘要</strong><pre id="wb-detail-output" class="wb-output">未提供</pre></div>
+              <div><strong>错误</strong><pre id="wb-detail-error" class="wb-output" hidden></pre></div>
+              <p id="wb-verification" class="wb-facts"></p>
+              <div class="wb-actions"><button id="wb-verify" class="btn" type="button">标记人工已核对</button><button id="wb-cancel" class="btn danger" type="button">请求停止</button></div>
+              <p id="wb-action-message" class="wb-message" role="status"></p>
+              <div class="field"><label class="field-label" for="wb-append-message">补充要求（沿用原会话，不切换模型）</label><textarea id="wb-append-message" rows="3" maxlength="50000"></textarea></div>
+              <div class="wb-actions"><button id="wb-append" class="btn primary" type="button">保存补充工作单</button></div>
+              <div class="primary-row"><strong>事件时间线</strong><button id="wb-events-earlier" class="btn small" type="button" hidden>加载更早事件</button></div>
+              <ol id="wb-events" class="wb-events"></ol>
+              <p id="wb-events-empty" class="wb-message">未提供事件。</p>
+            </div>
+          </div>
+        </div>
       </section>
       <section class="settings" aria-label="SDD 任务文档设置">
         <div class="primary-row">
@@ -322,7 +401,7 @@
       <div class="primary-row">
         <div class="primary-copy">
           <h2><label for="usage-switch">发送匿名使用统计</label><span id="usage-state" class="state-chip">已关闭</span></h2>
-          <p class="settings-help">帮助改进插件，统计活跃安装数。未保存过选择时默认开启，可随时关闭。发送到 stats.helloping.ccwu.cc，仅含随机安装 ID 和插件版本，服务端记录 UTC 日期；不含代码、提示词、路径或账号。</p>
+          <p id="usage-help" class="settings-help">帮助改进插件，统计活跃安装数。未保存过选择时默认开启，可随时关闭。发送到 stats.helloping.ccwu.cc，仅含随机安装 ID 和插件版本，服务端记录 UTC 日期；不含代码、提示词、路径或账号。</p>
         </div>
         <input id="usage-switch" class="switch" type="checkbox" role="switch" aria-label="发送匿名使用统计" aria-describedby="usage-message" disabled>
       </div>

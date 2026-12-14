@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -23,7 +24,7 @@ async function waitForProcessExit(pid, timeoutMs) {
 }
 
 async function fixture(t) {
-  const home = await mkdtemp('/tmp/cta-backend-');
+  const home = await tempDirectory('cta-backend-');
   // Backend tests must never reach the production statistics endpoint now that
   // an absent preference defaults to enabled.
   await writeFile(join(home, 'usage-settings.json'), '{"enabled":false}\n');
@@ -89,7 +90,7 @@ test('shared backend rejects foreign origins and missing credentials; private to
   });
   assert.equal(foreignHost, 403);
   assert.equal((await fetch(backend.url + '/mcp', { headers })).status, 405);
-  assert.equal((await stat(join(home, 'backend-auth.json'))).mode & 0o777, 0o600);
+  assert.equal((await stat(join(home, 'backend-auth.json'))).mode & (process.platform === 'win32' ? 0o600 : 0o777), 0o600);
   assert.ok(!(await readFile(join(home, 'backend.json'), 'utf8')).includes(headers.Authorization.slice(7)));
 });
 

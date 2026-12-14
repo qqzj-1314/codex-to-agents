@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -25,7 +26,7 @@ const NEW_ENV = ['HOME', 'CODEX_HOME'];
 const shellQuote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
 async function fixture(t, name = 'data') {
-  const root = await mkdtemp('/tmp/cta-transport-');
+  const root = await tempDirectory('cta-transport-');
   const home = join(root, name);
   await mkdir(home, { recursive: true });
   // Every test that reaches a backend keeps the production statistics
@@ -36,6 +37,7 @@ async function fixture(t, name = 'data') {
 }
 
 async function fakeCodex(root) {
+  if (process.platform === 'win32') return fixtureCli;
   const executable = join(root, 'codex');
   await writeFile(executable, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(fixtureCli)} "$@"\n`, { mode: 0o755 });
   return executable;
@@ -89,7 +91,7 @@ test('transport preference defaults to stdio, remembers an explicit choice, and 
 
   await saveTransport(home, 'http');
   assert.equal(await readTransport(home), 'http');
-  assert.equal((await stat(join(home, TRANSPORT_FILE))).mode & 0o777, 0o600);
+  assert.equal((await stat(join(home, TRANSPORT_FILE))).mode & (process.platform === 'win32' ? 0o600 : 0o777), 0o600);
   assert.equal(await resolveTransport(home), 'http');
   // An explicit run-time choice wins without rewriting the saved preference.
   assert.equal(await resolveTransport(home, 'stdio'), 'stdio');

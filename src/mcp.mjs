@@ -1,11 +1,15 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { OrderBook, definitions, inspectOrderId } from './orders.mjs';
+import { OrderBook, definitions, inspectOrderId, modelWorkSubmitSchema, declaredSourceWorkSubmitSchema, DECLARED_SOURCE_NOTE, workSubmitDescription, sourceSchema } from './orders.mjs';
 import { EXECUTORS } from './executors.mjs';
 import { readDelegation, assertPermissionDispatchable } from './delegation.mjs';
 import { registerSddTask } from './sdd-tools.mjs';
 import { createRecentOrderReader } from './recent-orders.mjs';
+import { installationIdentity, assertDevelopmentHome } from './development.mjs';
+import { SOURCE_META } from './source.mjs';
+
+export const MCP_LIMITS = Object.freeze({ maxToolInputElements: 2000, maxRequestBodySize: 1024 * 1024 });
 import {
   OrderObserver, compactRuntimes, summarizeOrder,
   WAIT_DEFAULT_TIMEOUT_MS, WAIT_MAX_TIMEOUT_MS,
@@ -14,13 +18,37 @@ import {
 const response = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value });
 const WAIT_ORDER_ID_DESCRIPTION = 'UUID of a saved work order to wait for. Must be an order_id returned by work_submit or work_update; task titles and cw- conversation IDs are not valid.';
 
-export async function createMcp(home, { panelOnly = false, onOrder, onRuntime, snapshot, onSettings, onPanel, onUsage, recentOrders } = {}) {
+// The development board saves the default executor and pinned model, and the
+// model has no tool that writes them, so genuinely new development work follows
+// that saved choice instead of silently falling back to a CLI default. An
+// explicit executor/provider/model/effort still wins, and a route pinned for one
+// executor is never applied to another executor.
+async function withDevelopmentDefaults(home, input) {
+  let preference;
+  try { preference = await readDelegation(home); }
+  catch { throw new Error('协作台保存的默认执行端/模型设置无法读取，请先在看板重新保存该设置后再派工。'); }
+  const executor = input.executor ?? preference.executor;
+  const pinned = executor === preference.executor && input.provider === undefined
+    && input.model === undefined && input.effort === undefined && preference.route;
+  return {
+    ...input,
+    ...(input.executor === undefined ? { executor } : {}),
+    ...(pinned ? {
+      provider: preference.route.provider, model: preference.route.model,
+      ...(preference.effort ? { effort: preference.effort } : {}),
+    } : {}),
+  };
+}
+
+export async function createMcp(home, { panelOnly = false, development = false, legacyHome, onOrder, onRuntime, snapshot, onSettings, onPanel, onUsage, recentOrders } = {}) {
+  if (development) assertDevelopmentHome(home, { legacyHome });
   const book = new OrderBook(home);
   await book.open();
-  const server = new McpServer({ name: 'codex-to-agents', version: '0.1.0' });
+  const identity = installationIdentity(development);
+  const server = new McpServer({ name: identity.serverName, version: '0.1.0' }, { maxToolInputElements: MCP_LIMITS.maxToolInputElements });
   if (panelOnly) {
     const { registerPanel } = await import('./panel.mjs');
-    registerPanel(server, home, { snapshot, onSettings, onRuntime, onPanel, onUsage });
+    registerPanel(server, home, { development, snapshot, onSettings, onRuntime, onPanel, onUsage, onOrder, recentOrders });
     return server;
   }
   const listing = recentOrders ?? createRecentOrderReader(home);
@@ -44,22 +72,37 @@ export async function createMcp(home, { panelOnly = false, onOrder, onRuntime, s
     try { await close(); } finally { await cleanup(); }
   })();
   for (const [kind, definition] of Object.entries(definitions)) {
+    const declaredSource = development && kind === 'work_submit';
     server.registerTool(kind, {
-      description: definition.text, inputSchema: definition.schema,
+      description: (declaredSource ? workSubmitDescription({ development: true }) + DECLARED_SOURCE_NOTE : definition.text),
+      inputSchema: declaredSource ? declaredSourceWorkSubmitSchema
+        : kind === 'work_submit' ? modelWorkSubmitSchema : definition.schema,
       annotations: { destructiveHint: definition.destructive ?? false, readOnlyHint: false, openWorldHint: true },
-    }, async input => {
+    }, async (input, extra) => {
       try {
-        // A saved new-session permission needs a running consumer that can apply it.
-        // Enforce that only for genuinely new work: a retry reusing an existing
-        // order_id must still reach OrderBook, which returns reused:true for the
-        // same payload and rejects a changed one. Otherwise an idempotent
-        // receipt would start failing after DSH goes offline or its capability
-        // heartbeat changes.
+        let submitted = input;
+        let intent;
         if (kind === 'work_submit') {
+          // The replay guard compares the caller's own request, so a retry is
+          // recognised with the same intent as its first submission, before any
+          // saved default is re-resolved. An uncertain retry must always reach
+          // OrderBook, which answers reused:true for the original request and
+          // rejects a changed one: requiring a dispatchable consumer first would
+          // make an idempotent receipt start failing after the executor went
+          // offline or its capability heartbeat changed.
+          intent = input;
           const existing = input.order_id ? await book.request(input.order_id) : null;
-          if (!existing) await assertPermissionDispatchable(home, input.executor ?? 'dsh');
+          if (!existing) {
+            submitted = development ? await withDevelopmentDefaults(home, input) : input;
+            const host = extra?._meta?.[SOURCE_META];
+            const source = host ? sourceSchema.parse(host)
+              : development && input.source ? sourceSchema.parse(input.source) : null;
+            if (source) submitted = { ...submitted, source };
+            // A saved new-session permission needs a running consumer that can apply it.
+            await assertPermissionDispatchable(home, submitted.executor ?? 'dsh');
+          }
         }
-        const order = await book.submit(kind, input);onOrder?.();return response(order);
+        const order = await book.submit(kind, submitted, { intent });if (!order.reused) onOrder?.();return response(order);
       }
       catch (error) { return { isError: true, content: [{ type: 'text', text: error.message }] }; }
     });

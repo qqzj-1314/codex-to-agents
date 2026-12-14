@@ -10,6 +10,7 @@ import {
 import {
   normalizeQoderPermission, permissionControl, permissionValueName, readExecutorPermission,
 } from './permissions.mjs';
+import { orderEventVersion, recordReceiptEvent, toolResultText, toolSummary } from './order-events.mjs';
 
 // Qoder CLI adapter. Every work order owns one short-lived headless child
 // (`-p --output-format stream-json`), never a long-lived interactive process.
@@ -42,7 +43,7 @@ function deferred() {
 }
 
 export class Qoder {
-  constructor(settings = {}, { spawn = nodeSpawn, now = Date.now } = {}) {
+  constructor(settings = {}, { spawn = settings.spawn ?? nodeSpawn, now = Date.now } = {}) {
     this.settings = settings;
     this.spawn = spawn;
     this.now = now;
@@ -111,7 +112,7 @@ export class Qoder {
     const { signal } = this.catalogController;
     this.catalogPending = (async () => {
       const executable = await this.resolveExecutable(signal);
-      const listing = await listModels(executable.executable, { signal, timeout: this.settings.catalogTimeoutMs });
+      const listing = await listModels(executable.executable, { signal, timeout: this.settings.catalogTimeoutMs, run: this.settings.runCli });
       if (listing.aborted) throw new Error('Qoder CLI 模型目录读取已取消（消费者关闭）。');
       if (listing.error || listing.status !== 0) throw new Error(listModelsError(listing));
       const models = parseModelList(listing.stdout);
@@ -139,7 +140,7 @@ export class Qoder {
   // unsupported capability instead of guessing a value.
   async permissionCapability(executable, signal) {
     if (this.permissionProbe) return this.permissionProbe;
-    const probed = await readPermissionModes(executable, { signal, timeout: this.settings.permissionTimeoutMs });
+    const probed = await readPermissionModes(executable, { signal, timeout: this.settings.permissionTimeoutMs, run: this.settings.runCli });
     this.permissionProbe = permissionControl('qoder', probed.modes, { available: probed.available, reason: probed.reason });
     return this.permissionProbe;
   }
@@ -165,7 +166,7 @@ export class Qoder {
     const executable = await resolveExecutable({
       executable: this.settings.executable,
       home: this.settings.userHome,
-      signal,
+      signal, run: this.settings.runCli,
     });
     this.executableCache = executable;
     return executable;
@@ -234,9 +235,10 @@ export class Qoder {
     if (permission) this.requirePermissionSupport(catalog, permission);
     const receipt = {
       order_id: order.id, directory, route, native_session_id: null, permission,
-      status: 'starting', progress: '正在启动 Qoder CLI…', text: '',
+      status: 'starting', progress: '正在启动 Qoder CLI…', text: '', events: [], event_seq: 0, native_model: null,
       started_at: new Date().toISOString(),
     };
+    recordReceiptEvent(receipt, { event_id: 'status:starting', type: 'status', status: 'starting', text: receipt.progress });
     this.turns.set(order.id, receipt);
     this.spawnProcess(receipt, { executable: catalog.executable, resume: null });
     await this.save(receipt);
@@ -395,16 +397,28 @@ export class Qoder {
     }
     if (message.type === 'user') {
       const blocks = message.message?.content ?? message.content;
-      if (Array.isArray(blocks) && blocks.some(block => block?.type === 'tool_result')) {
-        receipt.progress = 'Qoder CLI 已收到工具结果，继续执行。';
-        this.persist(receipt);
+      if (Array.isArray(blocks)) {
+        for (const [index, block] of blocks.entries()) {
+          if (block?.type !== 'tool_result') continue;
+          receipt.progress = 'Qoder CLI 已收到工具结果，继续执行。';
+          recordReceiptEvent(receipt, {
+            event_id: `tool:${block.tool_use_id ?? `result:${index}`}:result`, type: block.is_error ? 'error' : 'result',
+            tool: '工具结果', text: block.is_error ? '工具返回错误。' : '工具已返回结果。',
+            summary: toolResultText(block.content ?? block.text ?? ''),
+          });
+        }
+        if (blocks.some(block => block?.type === 'tool_result')) this.persist(receipt);
       }
       return;
     }
     if (message.type === 'stream_event') {
       const delta = message.event?.delta;
       if (delta?.type === 'text_delta' && delta.text) this.appendText(record, delta.text);
-      else if (delta?.type === 'thinking_delta') receipt.progress = 'Qoder CLI 正在思考…';
+      else if (delta?.type === 'thinking_delta') {
+        receipt.progress = 'Qoder CLI 正在思考…';
+        recordReceiptEvent(receipt, { event_id: 'stream:thinking', type: 'status', status: 'thinking',
+          text: '执行端公开状态：正在思考；未记录或重建内部推理内容。' });
+      }
       return;
     }
     if (message.type === 'result') {
@@ -448,6 +462,10 @@ export class Qoder {
     receipt.native_model = typeof message.model === 'string' ? message.model : null;
     receipt.native_permission_mode = typeof message.permissionMode === 'string' ? message.permissionMode : null;
     receipt.cli_version = typeof message.qodercli_version === 'string' ? message.qodercli_version : null;
+    recordReceiptEvent(receipt, {
+      event_id: 'system:init', type: 'model', status: 'initialized', text: 'Qoder CLI 会话已初始化。',
+      summary: `执行端报告模型：${receipt.native_model ?? '未提供'}；请求模型：${receipt.route?.model ?? '执行端默认'}`,
+    });
     // Qoder reports the mode in its own camelCase spelling (accept_edits ->
     // acceptEdits). Compare through the alias table: only a genuinely different
     // mode may terminate the run, never a spelling difference.
@@ -501,6 +519,7 @@ export class Qoder {
       requested_permission: requested, reported_permission: reported ?? null,
       delivery_uncertain: delivered,
     };
+    recordReceiptEvent(receipt, { event_id: 'error:permission_mismatch', type: 'error', status: receipt.status, text: message });
     receipt.updated_at = new Date().toISOString();
     this.persist(receipt);
     const failure = Object.assign(new Error(message), {
@@ -515,11 +534,27 @@ export class Qoder {
     const receipt = record.receipt;
     const blocks = message.message?.content ?? message.content;
     if (!Array.isArray(blocks)) return;
-    for (const block of blocks) {
-      if (block?.type === 'text' && typeof block.text === 'string') this.appendText(record, block.text);
-      else if (block?.type === 'tool_use') receipt.progress = `Qoder CLI 正在使用工具 ${clean(block.name ?? 'unknown', 80)}。`;
-      else if (block?.type === 'thinking') receipt.progress = 'Qoder CLI 正在思考…';
-    }
+    const messageId = message.message?.id ?? message.id ?? 'unknown';
+    blocks.forEach((block, index) => {
+      if (block?.type === 'text' && typeof block.text === 'string') {
+        this.appendText(record, block.text);
+        receipt.events = (receipt.events ?? []).filter(event => event.event_id !== 'assistant:stream:text');
+        recordReceiptEvent(receipt, { event_id: `assistant:${messageId}:text:${index}`, type: 'text', text: block.text });
+      } else if (block?.type === 'tool_use') {
+        const name = clean(block.name ?? 'unknown', 80);
+        receipt.progress = `Qoder CLI 正在使用工具 ${name}。`;
+        recordReceiptEvent(receipt, {
+          event_id: `tool:${block.id ?? `${messageId}:${index}`}`, type: 'tool', tool: name,
+          text: receipt.progress, summary: toolSummary(name, block.input),
+        });
+      } else if (block?.type === 'thinking') {
+        receipt.progress = 'Qoder CLI 正在思考…';
+        recordReceiptEvent(receipt, {
+          event_id: `assistant:${messageId}:thinking:${index}`, type: 'status', status: 'thinking',
+          text: '执行端公开状态：正在思考；未记录或重建内部推理内容。',
+        });
+      }
+    });
     this.persist(receipt);
   }
 
@@ -527,6 +562,8 @@ export class Qoder {
     const receipt = record.receipt;
     receipt.text = (receipt.text + text).slice(-MAX_TEXT);
     receipt.progress = receipt.text.slice(-2000) || 'Qoder CLI 正在执行。';
+    const previous = receipt.events?.find(event => event.event_id === 'assistant:stream:text');
+    recordReceiptEvent(receipt, { event_id: 'assistant:stream:text', type: 'text', text: `${previous?.text ?? ''}${text}` });
   }
 
   result(record, message) {
@@ -566,6 +603,9 @@ export class Qoder {
         permission_denials: denials, permission_restricted: denials.length > 0,
         exit_confirmed: false,
       };
+      recordReceiptEvent(receipt, { event_id: 'result:success', type: 'result', status: 'finishing',
+        text: receipt.text || 'Qoder CLI 已返回成功结果，等待进程正常退出。',
+        summary: denials.length ? `${denials.length} 项权限请求被拒绝，结果可能受限。` : '成功结果已收到；尚未确认进程退出。' });
       this.finishGrace(record);
       return;
     }
@@ -610,6 +650,8 @@ export class Qoder {
       // Keep the note about denied permissions: it belongs to this result.
       receipt.progress = receipt.progress || receipt.output?.text || 'Qoder CLI 已完成任务。';
       receipt.output = { ...receipt.output, exit_code: 0, exit_confirmed: true };
+      recordReceiptEvent(receipt, { event_id: 'status:completed', type: 'status', status: 'completed',
+        text: 'Qoder CLI 已正常退出；执行端自报完成，仍需人工或 Codex 核对。' });
       receipt.updated_at = new Date().toISOString();
       this.persist(receipt);
       return;
@@ -643,6 +685,7 @@ export class Qoder {
       permission_denials: denials, permission_restricted: denials.length > 0,
       ...(record.stderr.trim() ? { stderr: clean(record.stderr, 800) } : {}),
     };
+    recordReceiptEvent(receipt, { event_id: `error:${kind}`, type: 'error', status: 'failed', text: message });
     receipt.updated_at = new Date().toISOString();
     this.persist(receipt);
     const failure = Object.assign(new Error(message), { definite: true, output: structuredClone(receipt.output) });
@@ -687,6 +730,17 @@ export class Qoder {
     // terminating the child; the resulting SIGTERM must not turn that into a
     // fabricated task failure.
     if (receipt.status === 'uncertain') return;
+    if (receipt.status === 'cancelling') {
+      receipt.status = 'cancelled';
+      receipt.progress = 'Qoder CLI 进程已退出，取消已确认。';
+      receipt.output = {
+        ...receipt.output, cancellation_requested: true, cancellation_confirmed: true,
+        native_status: 'cancelled', exit_code: code ?? null, signal: signal ?? null,
+      };
+      recordReceiptEvent(receipt, { event_id: 'status:cancelled', type: 'status', status: 'cancelled', text: receipt.progress });
+      this.persist(receipt);
+      return;
+    }
     if (!settled(receipt.status)) {
       if (code === 0) {
         this.fail(record, {
@@ -742,7 +796,8 @@ export class Qoder {
     if (settled(receipt.status)) return;
     receipt.status = 'cancelled';
     receipt.progress = 'Qoder CLI 已中断（退出码 130），任务未完成。';
-    receipt.output = { cancellation_requested: true, native_status: 'interrupted', conversation_id: receipt.conversation_id ?? null };
+    receipt.output = { cancellation_requested: true, cancellation_confirmed: true, native_status: 'interrupted', conversation_id: receipt.conversation_id ?? null };
+    recordReceiptEvent(receipt, { event_id: 'status:cancelled', type: 'status', status: 'cancelled', text: receipt.progress });
     for (const timer of Object.values(record.timers)) clearTimeout(timer);
     record.timers = {};
     this.persist(receipt);
@@ -753,6 +808,8 @@ export class Qoder {
       status: receipt.status, progress: receipt.progress,
       conversation_id: receipt.conversation_id, native_session_id: receipt.native_session_id,
       route: receipt.route, directory: receipt.directory, permission: receipt.permission ?? null,
+      native_model: receipt.native_model ?? null, reported_model: receipt.native_model ?? null,
+      events: structuredClone(receipt.events ?? []), event_version: orderEventVersion(receipt.events),
       ...(receipt.output ? { output: receipt.output } : {}),
       ...(receipt.error ? { error: receipt.error } : {}),
     };
@@ -800,9 +857,10 @@ export class Qoder {
         // follow-up keeps it even though every turn is a new CLI process; the
         // board is not read here.
         permission: location.permission ?? null,
-        status: 'starting', progress: '正在启动 Qoder CLI 并恢复会话…', text: '',
+        status: 'starting', progress: '正在启动 Qoder CLI 并恢复会话…', text: '', events: [], event_seq: 0, native_model: null,
         started_at: new Date().toISOString(),
       };
+      recordReceiptEvent(receipt, { event_id: 'status:starting', type: 'status', status: 'starting', text: receipt.progress });
       this.turns.set(order.id, receipt);
       const catalog = await this.describe().catch(error => { throw Object.assign(error, { definite: true }); });
       // The CLI may have been upgraded/downgraded since the original turn; the
@@ -814,7 +872,8 @@ export class Qoder {
     }
     const receipt = record.receipt;
     receipt.status = 'delivering';
-    receipt.progress = '已把任务写入 Qoder CLI stdin，等待会话初始化…';
+    receipt.progress = '正在向 Qoder CLI stdin 写入任务，等待会话初始化…';
+    recordReceiptEvent(receipt, { event_id: 'status:delivering', type: 'status', status: 'delivering', text: receipt.progress });
     await this.save(receipt);
     try {
       record.child.stdin.write(`${message}\n`);
@@ -844,38 +903,36 @@ export class Qoder {
     }
     receipt.status = 'executing';
     receipt.progress = 'Qoder CLI 已接收任务，正在执行。';
+    recordReceiptEvent(receipt, { event_id: 'status:executing', type: 'status', status: 'executing', text: receipt.progress });
     await this.save(receipt);
-    return {
-      status: 'executing', progress: receipt.progress,
-      conversation_id: receipt.conversation_id, native_session_id: receipt.native_session_id,
-      route: receipt.route, directory: receipt.directory,
-    };
+    return { ...this.executionReceipt(receipt), status: 'executing' };
   }
 
   async progress(order, state) {
     await this.writes;
     if (this.writeError) throw this.writeError;
     const receipt = this.turns.get(order.id) ?? await this.store.get(order.id);
-    if (!receipt) return { status: state.status === 'uncertain' ? 'uncertain' : 'executing', progress: '未找到该任务的 Qoder 运行记录。' };
-    if (receipt.status === 'completed') return { status: 'completed', progress: receipt.progress, output: receipt.output };
-    if (receipt.status === 'failed') return { status: 'failed', progress: receipt.progress, output: receipt.output, error: receipt.error ?? receipt.progress };
-    if (receipt.status === 'cancelled') return { status: 'cancelled', progress: receipt.progress, output: receipt.output };
-    if (receipt.status === 'uncertain') return { status: 'uncertain', progress: receipt.progress, ...(receipt.output ? { output: receipt.output } : {}) };
+    if (!receipt) return { status: state.status === 'uncertain' ? 'uncertain' : 'executing', progress: '未找到该任务的 Qoder 运行记录。', events: [] };
+    if (['completed', 'failed', 'cancelled', 'uncertain'].includes(receipt.status)) return this.executionReceipt(receipt);
     const record = this.processes.get(order.id);
     if (receipt.status === 'finishing') {
-      if (record && !record.exited) return { status: 'executing', progress: receipt.progress };
+      if (record && !record.exited) return { ...this.executionReceipt(receipt), status: 'executing' };
       receipt.status = 'uncertain';
       receipt.progress = 'Qoder CLI 报告了结果，但进程终态未能确认；不会自动重放。';
       receipt.output = { ...(receipt.output ?? {}), terminal_confirmed: false, conversation_id: receipt.conversation_id ?? null };
+      recordReceiptEvent(receipt, { event_id: 'status:uncertain', type: 'error', status: 'uncertain', text: receipt.progress });
       await this.save(receipt);
-      return { status: 'uncertain', progress: receipt.progress, output: receipt.output };
+      return this.executionReceipt(receipt);
     }
-    if (record && !record.exited) return { status: 'executing', progress: receipt.progress };
+    if (record && !record.exited) return {
+      ...this.executionReceipt(receipt), status: receipt.status === 'cancelling' ? 'cancelling' : 'executing',
+    };
     receipt.status = 'uncertain';
     receipt.progress = 'Qoder CLI 进程已退出且没有合法终态；结果无法确认，不会自动重放。';
     receipt.output = { text: receipt.text.slice(-MAX_TEXT), native_status: 'uncertain', terminal_confirmed: false, conversation_id: receipt.conversation_id ?? null };
+    recordReceiptEvent(receipt, { event_id: 'status:uncertain', type: 'error', status: 'uncertain', text: receipt.progress });
     await this.save(receipt);
-    return { status: 'uncertain', progress: receipt.progress, output: receipt.output };
+    return this.executionReceipt(receipt);
   }
 
   async cancel(sessionId) {
@@ -895,12 +952,17 @@ export class Qoder {
     if (status && settled(status)) {
       return { cancelled: false, already_terminal: true, conversation_id: sessionId, native_queue_cleared: false };
     }
+    if (status === 'cancelling') {
+      return { cancelled: false, cancellation_requested: true, request_accepted: true, already_cancelling: true,
+        cancellation_confirmed: false, conversation_id: sessionId, native_queue_cleared: false };
+    }
     if (!record || record.exited || !record.child) {
       throw Object.assign(new Error('Qoder CLI 进程已结束或未由本消费者持有，无法取消；没有删除任何会话。'), { definite: true });
     }
-    receipt.status = 'cancelled';
-    receipt.progress = '已请求取消 Qoder CLI 运行中的任务。';
-    receipt.output = { cancellation_requested: true, native_status: 'cancelling', conversation_id: sessionId };
+    receipt.status = 'cancelling';
+    receipt.progress = '已请求取消 Qoder CLI 运行中的任务，等待进程退出确认。';
+    receipt.output = { cancellation_requested: true, cancellation_confirmed: false, native_status: 'cancelling', conversation_id: sessionId };
+    recordReceiptEvent(receipt, { event_id: 'status:cancelling', type: 'status', status: 'cancelling', text: receipt.progress });
     for (const [name, timer] of Object.entries(record.timers)) {
       if (name === 'cancelGrace') continue;
       clearTimeout(timer);delete record.timers[name];
@@ -911,7 +973,8 @@ export class Qoder {
     // signalled. A CLI that ignores SIGINT gets a bounded SIGKILL.
     void this.terminate(record, { signal: 'SIGINT', graceMs: this.cancelGraceMs });
     return {
-      cancelled: true, interrupted: true, conversation_id: sessionId,
+      cancelled: false, cancellation_requested: true, request_accepted: true, interrupted: true,
+      cancellation_confirmed: false, conversation_id: sessionId,
       native_queue_cleared: false, queued_messages_retained: true, local_queued_orders_retained: true,
     };
   }

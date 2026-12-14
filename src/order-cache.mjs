@@ -55,13 +55,22 @@ function project(request, state) {
     model: state?.route?.model ?? input.model ?? null,
     provider: state?.route?.provider ?? input.provider ?? null,
     directory: state?.directory ?? input.directory ?? null,
+    source: input.source ?? null,
+    target_order: input.target_order ?? null,
+    requested_model: input.model ?? null,
+    requested_provider: input.provider ?? null,
+    reported_model: state?.native_model ?? state?.reported_model ?? null,
+    verification_status: state?.verification?.status === 'verified' ? 'verified' : 'unverified',
   };
 }
 
 const sameEntry = (a, b) => a.executor === b.executor && a.kind === b.kind && a.status === b.status
   && a.conversation_id === b.conversation_id && a.created_at === b.created_at && a.updated_at === b.updated_at
   && a.title === b.title && a.action === b.action && a.model === b.model && a.provider === b.provider
-  && a.directory === b.directory;
+  && a.directory === b.directory && a.target_order === b.target_order && a.requested_model === b.requested_model
+  && a.requested_provider === b.requested_provider && a.reported_model === b.reported_model
+  && a.verification_status === b.verification_status
+  && a.source?.chat_id === b.source?.chat_id && a.source?.turn_id === b.source?.turn_id;
 
 // Same-process producers wake resident consumers without waiting for a file
 // watcher. The map only lives while at least one subscriber exists, so no
@@ -304,6 +313,9 @@ export class OrderIndex {
           model: event.state.route?.model ?? previous.model,
           provider: event.state.route?.provider ?? previous.provider,
           directory: event.state.directory ?? previous.directory,
+          reported_model: event.state.native_model ?? event.state.reported_model ?? previous.reported_model,
+          verification_status: event.state.verification?.status === 'verified' ? 'verified'
+            : event.state.verification ? 'unverified' : previous.verification_status,
         };
         this.entries.set(id, next);
         if (!sameEntry(previous, next)) this.emit(new Map([[id, { id, executor: next.executor, status: next.status, previous: previous.status }]]));
@@ -322,6 +334,9 @@ export class OrderIndex {
   }
 
   onFileEvent(filename) {
+    // A retired watcher can still deliver an event queued before it closed; a
+    // closed index must not take that as work or mark orders dirty.
+    if (this.closed) return;
     const name = typeof filename === 'string' ? filename : filename?.toString?.();
     if (name && UUID_FILE.test(name)) this.dirty.add(name.slice(0, -5));
     this.scheduleSync();
@@ -332,7 +347,15 @@ export class OrderIndex {
     for (const directory of [this.requests, this.states]) {
       let info;
       try { info = await stat(directory); }
-      catch (error) { if (error.code === 'ENOENT') { this.closeWatcher(directory); continue; } throw error; }
+      catch (error) {
+        if (this.closed) break;
+        if (error.code === 'ENOENT') { this.closeWatcher(directory); continue; }
+        throw error;
+      }
+      // close() marks the index closed and empties the watcher map while this
+      // stat is pending. Resuming without re-checking would install watchers
+      // that outlive the closed index and keep reporting a deleted data directory.
+      if (this.closed) break;
       if (!info.isDirectory()) { this.closeWatcher(directory); continue; }
       const signature = `${info.dev}:${info.ino}`;
       if (this.watchers.has(directory) && this.signatures.get(directory) === signature) continue;
@@ -355,6 +378,9 @@ export class OrderIndex {
         this.signatures.set(directory, signature);
       } catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
+    // A close landing between the two directories would otherwise leave the
+    // watcher opened for the first one behind on a closed index.
+    if (this.closed) this.closeWatchers();
   }
 
   closeWatcher(directory) {
@@ -377,6 +403,9 @@ export class OrderIndex {
     this.unsubscribeLocal = null;
     this.closeWatchers();
     await this.syncing;
+    // The awaited recovery may have resumed and re-armed watchers on a path that
+    // was already past its closed check when close began.
+    this.closeWatchers();
     this.listeners.clear();
     this.entries.clear();
     this.invalid.clear();

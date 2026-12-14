@@ -24,7 +24,7 @@ const GIT_ENV = {
   GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
 };
 const git = (cwd, args) => new Promise((resolve, reject) => {
-  execFile('git', args, { cwd, env: GIT_ENV }, (error, stdout, stderr) => {
+  execFile('git', ['-c', 'core.autocrlf=false', ...args], { cwd, env: GIT_ENV }, (error, stdout, stderr) => {
     if (error) reject(new Error(`git ${args.join(' ')}: ${(stderr || error.message).trim()}`));
     else resolve(String(stdout).trim());
   });
@@ -40,6 +40,7 @@ const shellQuote = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 // that record at an isolated fixture so the real CLI, user config and plugin
 // cache are never touched.
 async function fakeCodex(root) {
+  if (process.platform === 'win32') return fixtureCli;
   const executable = join(root, 'recorded-codex');
   await writeFile(executable,
     `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(fixtureCli)} "$@"\n`, { mode: 0o755 });
@@ -48,7 +49,8 @@ async function fakeCodex(root) {
 
 function runFixture(executable, args) {
   return new Promise((resolve, reject) => {
-    execFile(executable, args, { env: process.env, encoding: 'utf8' }, (error, stdout, stderr) => {
+    const javascript = /\.[cm]?js$/i.test(executable);
+    execFile(javascript ? process.execPath : executable, [...(javascript ? [executable] : []), ...args], { env: process.env, encoding: 'utf8' }, (error, stdout, stderr) => {
       if (error) reject(new Error((stderr || error.message).trim()));
       else resolve(stdout);
     });
@@ -106,6 +108,7 @@ async function repository(t) {
   const home = join(root, 'home');
   await git(root, ['init', '--bare', '--initial-branch=main', bare]);
   await git(root, ['init', '--initial-branch=main', source]);
+  await git(source, ['config', 'core.autocrlf', 'false']);
   await writeFile(join(source, 'package.json'), JSON.stringify({ name: '@yichen/codex-to-agents', version: '0.0.0' }, null, 2));
   await writeFile(join(source, 'package-lock.json'), JSON.stringify({ name: '@yichen/codex-to-agents', lockfileVersion: 3, packages: {} }, null, 2));
   await mkdir(join(source, 'src'), { recursive: true });
@@ -116,6 +119,7 @@ async function repository(t) {
   await git(source, ['push', '-u', 'origin', 'main']);
   await git(bare, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
   await git(root, ['clone', '--quiet', bare, install]);
+  await git(install, ['config', 'core.autocrlf', 'false']);
   const npmCli = join(root, 'fake-npm-cli.js');
   await writeFile(npmCli, "process.stdout.write('10.9.7\\n');\n");
   const commit = async (files, message = 'change') => {
@@ -205,7 +209,7 @@ test('an available update fast-forwards, keeps untracked SDD documents and prese
   }));
   assert.equal(applying.status, 'updating');
   const updated = await settle(repo.home);
-  assert.equal(updated.status, 'updated');
+    assert.equal(updated.status, 'updated', JSON.stringify(updated));
   assert.equal(updated.current, latest);
   assert.equal(updated.latest, latest);
   assert.equal(updated.branch, 'main');

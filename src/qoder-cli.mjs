@@ -23,14 +23,14 @@ const unparsed = message => Object.assign(new Error(message), { code: 'QODER_CAT
 
 // Run one CLI command with a hard timeout. Resolves to a result object instead
 // of throwing, so callers can distinguish non-zero exits from spawn failures.
-export function runCli(executable, args, { timeout = QODER_VERSION_TIMEOUT_MS, signal, maxBuffer = MAX_PROBE_BYTES } = {}) {
+export function runCli(executable, args, { timeout = QODER_VERSION_TIMEOUT_MS, signal, maxBuffer = MAX_PROBE_BYTES, env = process.env } = {}) {
   return new Promise(resolve => {
     let settled = false;
     const finish = value => { if (!settled) { settled = true;resolve(value); } };
     let child;
     try {
       child = execFile(executable, args, {
-        encoding: 'utf8', timeout, maxBuffer, signal, windowsHide: true,
+        encoding: 'utf8', timeout, maxBuffer, signal, windowsHide: true, env,
       }, (error, stdout = '', stderr = '') => {
         const status = error ? (Number.isInteger(error.code) ? error.code : null) : 0;
         finish({

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createQoderFixture, QODER_FIXTURE_VERSION } from './fixtures/qoder-cli-fixture.mjs';
 import {
   listModelsError, parseModelList, parsePermissionModes, probeExecutable, qoderCandidates, readPermissionModes,
@@ -61,15 +61,15 @@ test('resolveEffort never invents a value and omits the default', () => {
 
 test('discovery verifies the configured executable and never silently substitutes it', async t => {
   const fixture = await createQoderFixture(t);
-  const explicit = await resolveExecutable({ executable: fixture.executable });
+  const explicit = await resolveExecutable({ executable: fixture.executable, run: fixture.runCli });
   assert.equal(explicit.version, QODER_FIXTURE_VERSION);
   await assert.rejects(resolveExecutable({ executable: '/nonexistent/qodercli' }), error => error.code === 'QODER_NOT_FOUND');
   await assert.rejects(probeExecutable('relative/qodercli'), /绝对路径/);
-  const discovered = await resolveExecutable({ pathEnv: dirname(fixture.executable), home: '/nonexistent' });
+  const discovered = await resolveExecutable({ pathEnv: dirname(fixture.executable), home: '/nonexistent', run: fixture.runCli, platform: 'linux' });
   assert.equal(discovered.executable, fixture.executable);
-  assert.ok(qoderCandidates({ pathEnv: '/a:/b', home: '/Users/example' }).includes('/Users/example/.local/bin/qodercli'));
+  assert.ok(qoderCandidates({ pathEnv: '/a:/b', home: '/Users/example', platform: 'linux' }).includes(join('/Users/example', '.local', 'bin', 'qodercli')));
   fixture.setControl({ version: 'not-a-version' });
-  await assert.rejects(probeExecutable(fixture.executable), /版本检查失败/);
+  await assert.rejects(probeExecutable(fixture.executable, { run: fixture.runCli }), /版本检查失败/);
 });
 
 test('catalog probes are asynchronous and bounded by a timeout', async t => {
@@ -77,7 +77,7 @@ test('catalog probes are asynchronous and bounded by a timeout', async t => {
   const started = Date.now();
   let timerFired = false;
   const timer = new Promise(resolve => setTimeout(() => { timerFired = true;resolve(); }, 150));
-  const listing = await runCli(fixture.executable, ['--list-models'], { timeout: 400 });
+  const listing = await fixture.runCli(fixture.executable, ['--list-models'], { timeout: 400 });
   assert.equal(listing.timedOut, true);
   await timer;
   assert.equal(timerFired, true, 'a hung catalog probe must not block the event loop');
@@ -100,7 +100,7 @@ test('reads the real --permission-mode choices and never guesses an absent flag'
   assert.equal(parsePermissionModes('Options:\n  --permission-mode <mode>  Set mode\n'), null);
 
   const fixture = await createQoderFixture(t);
-  const probed = await readPermissionModes(fixture.executable);
+  const probed = await readPermissionModes(fixture.executable, { run: fixture.runCli });
   assert.equal(probed.available, true);
   // default is represented by omitting the flag on the board, so only explicit
   // modes are offered here.

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { access, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -6,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { OrderBook } from '../src/orders.mjs';
 import { createMcp } from '../src/mcp.mjs';
 import { stopBackend } from '../src/backend-control.mjs';
@@ -15,7 +16,7 @@ const NORMAL_TOOLS = ['conversation_control', 'runtime_info', 'sdd_task', 'work_
 const PLAN = '# 模型完整规划\n\n## 目标\n\n把规划保存到共享文档。\n\n## 范围\n\n只写 SDD 文档，不改代码。\n\n## 计划\n\n1. 读取工作区\n2. 创建任务文档\n\n## 验收条件\n\n- [ ] task.md 与规划一致\n';
 
 test('real MCP stdio exposes exactly eight tools, saves a complete model plan, and supports offline orders', async () => {
-  const home = await mkdtemp('/tmp/cw-mcp-');
+  const home = await tempDirectory('cw-mcp-');
   // The shared backend must not send production usage statistics from tests.
   await writeFile(join(home, 'usage-settings.json'), '{"enabled":false}\n');
   const client = new Client({ name: 'codex-to-agents-test', version: '1.0' });
@@ -49,7 +50,7 @@ test('real MCP stdio exposes exactly eight tools, saves a complete model plan, a
 });
 
 test('real MCP stdio documents order_id generation and rejects malformed IDs before any work is saved', async () => {
-  const home = await mkdtemp('/tmp/cw-mcp-id-');
+  const home = await tempDirectory('cw-mcp-id-');
   await writeFile(join(home, 'usage-settings.json'), '{"enabled":false}\n');
   const client = new Client({ name: 'codex-to-agents-id-test', version: '1.0' });
   const call = async (name, args) => {
@@ -97,7 +98,7 @@ test('real MCP stdio documents order_id generation and rejects malformed IDs bef
 });
 
 test('model sdd_task is object-schemed, cannot choose the workspace root, writes complete plans only, and submits no work', async () => {
-  const home = await mkdtemp('/tmp/cw-mcp-sdd-');
+  const home = await tempDirectory('cw-mcp-sdd-');
   const server = await createMcp(home);
   const client = new Client({ name: 'model-sdd-test', version: '1.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -129,7 +130,7 @@ test('model sdd_task is object-schemed, cannot choose the workspace root, writes
     assert.equal(created.content, PLAN);
     assert.equal(created.task.title, '模型完整规划');
     assert.equal(created.path, created.task.path);
-    assert.ok(created.path.startsWith('/'), 'the response carries an absolute document path for the work order');
+    assert.ok(isAbsolute(created.path), 'the response carries an absolute document path for the work order');
     assert.equal(await readFile(created.path, 'utf8'), PLAN);
     assert.doesNotMatch(created.content, /待填写/);
     assert.deepEqual(await readdir(join(projectDirectory, created.task.id)), ['task.md']);
@@ -173,7 +174,7 @@ test('model sdd_task is object-schemed, cannot choose the workspace root, writes
 });
 
 test('cross-surface MCP: model save, panel read/edit, stale model revision rejection, and a real workspace switch fence', async () => {
-  const home = await mkdtemp('/tmp/cw-mcp-cross-');
+  const home = await tempDirectory('cw-mcp-cross-');
   const connections = [];
   const connect = async options => {
     const server = await createMcp(home, options);
@@ -274,7 +275,7 @@ test('cross-surface MCP: model save, panel read/edit, stale model revision rejec
 });
 
 test('model sdd_task cannot flip the SDD switch and its writes are rejected while the board has it OFF', async () => {
-  const home = await mkdtemp('/tmp/cw-mcp-switch-');
+  const home = await tempDirectory('cw-mcp-switch-');
   const connections = [];
   const connect = async options => {
     const server = await createMcp(home, options);
@@ -361,7 +362,7 @@ test('model sdd_task cannot flip the SDD switch and its writes are rejected whil
 });
 
 test('work_submit blocks a saved DSH permission the running consumer cannot honor', async () => {
-  const home = await mkdtemp('/tmp/cw-mcp-permission-');
+  const home = await tempDirectory('cw-mcp-permission-');
   const server = await createMcp(home);
   const client = new Client({ name: 'permission-guard-test', version: '1.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -401,7 +402,7 @@ test('work_submit blocks a saved DSH permission the running consumer cannot hono
 });
 
 test('an existing work order stays idempotent when DSH later loses permission capability', async () => {
-  const home = await mkdtemp('/tmp/cw-mcp-permission-reuse-');
+  const home = await tempDirectory('cw-mcp-permission-reuse-');
   const server = await createMcp(home);
   const client = new Client({ name: 'permission-reuse-test', version: '1.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -447,7 +448,7 @@ test('an existing work order stays idempotent when DSH later loses permission ca
 
 
 test('work_submit blocks Hermes and Qoder saved permissions their running consumer cannot honor', async () => {
-  const home = await mkdtemp('/tmp/cw-mcp-permission-cross-');
+  const home = await tempDirectory('cw-mcp-permission-cross-');
   const server = await createMcp(home);
   const client = new Client({ name: 'permission-cross-test', version: '1.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();

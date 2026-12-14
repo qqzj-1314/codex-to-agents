@@ -4,6 +4,8 @@ import { settingsSnapshot } from './settings-snapshot.mjs';
 import { EXECUTORS } from './executors.mjs';
 import { delegationInputSchema, saveDelegation, readDelegation } from './delegation.mjs';
 import { saveUsageSetting } from './usage.mjs';
+import { installationIdentity } from './development.mjs';
+import { workbenchInputSchema } from './workbench.mjs';
 
 export const PANEL_URI = 'ui://codex-to-agents/board/v3';
 // Old board pages predate the workspace fence: they send document actions with
@@ -46,31 +48,52 @@ const updateSchema = z.object({ action: z.enum(['status', 'check', 'apply', 'che
 const UPDATE_STATUSES = new Set(['idle', 'checking', 'up_to_date', 'available', 'blocked', 'updating', 'updated', 'failed']);
 const UPDATE_DESCRIPTION = 'Read, check or install updates for the local codex-to-agents plugin installation. status reads the cached local state without network access; check contacts the verified project remote; check_daily checks at most once per 24 hours across boards and may install when the user enabled auto updates; set_auto saves the user-selected enabled boolean (default off); apply installs a fast-forward update of the verified default branch while the installation is clean and idle. Accepts action and enabled only for set_auto, never a path, URL or command. App-only; the model cannot see or call it.';
 
-let builtHtml;
-export async function panelHtml() {
-  return builtHtml ??= buildHtml();
+const builtHtml = new Map();
+export async function panelHtml({ development = false } = {}) {
+  const key = development ? 'development' : 'production';
+  if (!builtHtml.has(key)) builtHtml.set(key, await buildHtml(development));
+  return builtHtml.get(key);
 }
 
-async function buildHtml() {
-  const [html, bridge, client, sdd] = await Promise.all(['monitor.html', 'panel-bridge.js', 'monitor-client.js', 'sdd-client.js']
-    .map(name => readFile(new URL(name, import.meta.url), 'utf8')));
-  const script = (bridge + '\n' + client + '\n' + sdd).replace(/<\/script/gi, '<\\/script');
+async function buildHtml(development) {
+  const names = ['monitor.html', 'panel-bridge.js', 'monitor-client.js', 'sdd-client.js', ...(development ? ['workbench-client.js'] : [])];
+  const [html, ...scripts] = await Promise.all(names.map(name => readFile(new URL(name, import.meta.url), 'utf8')));
+  const bootstrap = development ? 'window.agentsDevelopment=true;window.agentsAppName="agents-workbench-dev";\n' : '';
+  const script = (bootstrap + scripts.join('\n')).replace(/<\/script/gi, '<\\/script');
   return html.replace('<script src="/monitor-client.js" defer></script>', `<script defer>${script}</script>`)
     .replace('<script src="/sdd-client.js" defer></script>', '')
     .replace('<script defer>', '<script type="module">');
 }
 
-export function registerPanel(server, home, { snapshot = () => settingsSnapshot(home), onSettings, onRuntime, onPanel, onUsage, runUpdate } = {}) {
-  server.registerResource('agents-board', PANEL_URI, { title: 'Agents 看板', mimeType, _meta: { ui } }, async () => ({
-    contents: [{ uri: PANEL_URI, mimeType, text: await panelHtml(), _meta: {
+export function registerPanel(server, home, { development = false, snapshot, onSettings, onRuntime, onPanel, onUsage, onOrder, recentOrders, runUpdate } = {}) {
+  const identity = installationIdentity(development);
+  const panelUri = identity.panelUri;
+  const readSnapshot = async () => {
+    const value = await (snapshot ?? (() => settingsSnapshot(home, { development })))();
+    return development && !value.activation ? { ...value, activation: { status: 'unknown' } } : value;
+  };
+  let workbench;
+  const getWorkbench = () => workbench ??= (async () => {
+    const { Workbench } = await import('./workbench.mjs');
+    return new Workbench(home, { onOrder, recentOrders });
+  })();
+  const close = server.close.bind(server);let closing;
+  server.close = () => closing ??= (async () => {
+    try { await close(); }
+    finally { if (workbench) await (await workbench).close(); }
+  })();
+  server.registerResource(identity.resource, panelUri, { title: identity.displayName, mimeType, _meta: { ui } }, async () => ({
+    contents: [{ uri: panelUri, mimeType, text: await panelHtml({ development }), _meta: {
       ui, 'openai/ui': { availableDisplayModes: ['fullscreen'], preferredDisplayMode: 'fullscreen' },
     } }],
   }));
   server.registerTool('open_panel', {
-    title: 'Agents 看板', description: 'Open the Agents board inside Codex to choose the execution agent, its available model and the automatic delegation switch.',
+    title: identity.displayName, description: development
+      ? 'Open the development workbench to control automatic delegation, choose executor/models, submit tasks and inspect progress.'
+      : 'Open the Agents board inside Codex to choose the execution agent, its available model and the automatic delegation switch.',
     inputSchema: z.object({}).strict(), annotations: { readOnlyHint: true, openWorldHint: false },
-    _meta: { ui: { resourceUri: PANEL_URI }, 'openai/ui': { entrypoints: [{ type: 'global' }, { type: 'thread' }] } },
-  }, async () => ({ content: [{ type: 'text', text: 'Agents 看板已打开。自动派工由看板中的开关控制。' }] }));
+    _meta: { ui: { resourceUri: panelUri }, 'openai/ui': { entrypoints: [{ type: 'global' }, { type: 'thread' }] } },
+  }, async () => ({ content: [{ type: 'text', text: `${identity.displayName}已打开。自动派工由看板中的开关控制。` }] }));
   for (const [name, description, schema, action] of [
     ['panel_snapshot', 'Read delegation preferences and available executor models. refresh_models loads the selected executor runtime without submitting work.',
       z.object({ executor: z.enum(EXECUTORS).optional(), refresh_models: z.boolean().optional() }).strict(), async ({ executor, refresh_models }) => {
@@ -80,24 +103,48 @@ export function registerPanel(server, home, { snapshot = () => settingsSnapshot(
           Promise.resolve(onRuntime?.(executor ?? (await readDelegation(home)).executor))
             .catch(error => console.error(error.message));
         }
-        return snapshot();
+        return readSnapshot();
       }],
-    ['panel_settings', 'Save the automatic delegation preference selected by the user in the Agents board. Does not submit or cancel work.', delegationInputSchema, async input => { const value = await saveDelegation(home, input);onSettings?.();return value; }],
+    ['panel_settings', development
+      ? 'Save the automatic delegation switch and default executor/model selected by the user in the workbench. Does not submit or cancel work.'
+      : 'Save the automatic delegation preference selected by the user in the Agents board. Does not submit or cancel work.', delegationInputSchema, async input => {
+      const value = await saveDelegation(home, input);onSettings?.();return value;
+    }],
   ]) {
     server.registerTool(name, { description, inputSchema: schema,
       annotations: { readOnlyHint: name === 'panel_snapshot', destructiveHint: false, openWorldHint: false },
-      _meta: { ui: { resourceUri: PANEL_URI, visibility: ['app'] } },
+      _meta: { ui: { resourceUri: panelUri, visibility: ['app'] } },
     }, async input => {
       try { return result(await action(input)); }
       catch (error) { return { isError: true, content: [{ type: 'text', text: error.message }] }; }
     });
   }
+  if (development) server.registerTool('panel_workbench', {
+    title: 'Agents 协作台任务',
+    description: 'App-only manual workbench actions. list and detail use bounded cursor pages; submit creates a new work order with an optional one-off model; append and cancel create real follow-up work orders; set_verification records only an explicit user review. No steer, hot model switching, latest-chat guessing, automatic replay, global update, delegation or telemetry changes.',
+    inputSchema: workbenchInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    _meta: { ui: { resourceUri: panelUri, visibility: ['app'] } },
+  }, async input => {
+    try {
+      const work = await getWorkbench();
+      let value;
+      if (input.action === 'list') value = await work.list(input);
+      else if (input.action === 'detail') value = await work.detail(input);
+      else if (input.action === 'submit') value = await work.submit(input);
+      else if (input.action === 'append' || input.action === 'cancel') value = await work.update(input.action, input);
+      else value = await work.verify(input);
+      return result(value);
+    } catch (error) { return { isError: true, content: [{ type: 'text', text: error.message }] }; }
+  });
   server.registerTool('panel_usage', {
     title: '匿名使用统计',
-    description: 'Save the anonymous usage-statistics consent selected by the user in the Agents board. Enabled by default when no saved choice exists. Accepts only enabled; does not change delegation or SDD. App-only.',
+    description: development
+      ? 'Save anonymous usage-statistics consent. Development defaults OFF; no request is sent until the user explicitly enables it. App-only.'
+      : 'Save the anonymous usage-statistics consent selected by the user in the Agents board. Enabled by default when no saved choice exists. Accepts only enabled; does not change delegation or SDD. App-only.',
     inputSchema: z.object({ enabled: z.boolean() }).strict(),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-    _meta: { ui: { resourceUri: PANEL_URI, visibility: ['app'] } },
+    _meta: { ui: { resourceUri: panelUri, visibility: ['app'] } },
   }, async ({ enabled }) => {
     try {
       const value = await saveUsageSetting(home, enabled);
@@ -116,7 +163,7 @@ export function registerPanel(server, home, { snapshot = () => settingsSnapshot(
     description: 'Read or change the shared SDD document workspace and its independent on/off switch selected by the user in the Agents board, and read or save one task.md inside it. get_workspace reports enabled; set_enabled is app-only; when off, register_project/create_task/save_task are refused. App-only; the model cannot see or call it.',
     inputSchema: sddSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-    _meta: { ui: { resourceUri: PANEL_URI, visibility: ['app'] } },
+    _meta: { ui: { resourceUri: panelUri, visibility: ['app'] } },
   }, async input => {
     if (LEGACY_BOARD_ACTIONS.has(input.action) && input.workspace_id == null) {
       return { isError: true, content: [{ type: 'text', text: LEGACY_BOARD_MESSAGE }] };
@@ -133,12 +180,16 @@ export function registerPanel(server, home, { snapshot = () => settingsSnapshot(
   // MCP surface, never in the model tool catalog.
   server.registerTool('panel_update', {
     title: '插件更新',
-    description: UPDATE_DESCRIPTION,
+    description: development ? 'Development build update and auto-update actions are disabled. This app-only tool always reports the disabled state without network, Git, storage or installation changes.' : UPDATE_DESCRIPTION,
     inputSchema: updateSchema,
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-    _meta: { ui: { resourceUri: PANEL_URI, visibility: ['app'] } },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: !development },
+    _meta: { ui: { resourceUri: panelUri, visibility: ['app'] } },
   }, async input => {
     try {
+      if (development) return result({
+        status: 'blocked', reason: 'development_updates_disabled', auto_update: false,
+        message: '开发版已禁用应用更新与自动更新；请在此独立副本中手动修改并由验收端复核。', restart_required: false,
+      });
       const update = runUpdate ?? (async (root, input) => (await import('./plugin-update.mjs')).runPluginUpdate(root, input));
       const value = await (await import('./update-reminder.mjs')).runBoardUpdate(home, input, update);
       if (!value || typeof value !== 'object' || !UPDATE_STATUSES.has(value.status)) {

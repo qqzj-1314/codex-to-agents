@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { tempDirectory } from './temp.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, access, readFile, writeFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -13,7 +14,7 @@ import { monitorSnapshot } from '../src/monitor.mjs';
 import { createUsageReporter, saveUsageSetting, usageStatus, USAGE_ENDPOINT } from '../src/usage.mjs';
 
 async function fixture(t) {
-  const home = await mkdtemp('/tmp/cta-usage-');
+  const home = await tempDirectory('cta-usage-');
   t.after(() => rm(home, { recursive: true, force: true }));
   return home;
 }
@@ -95,8 +96,8 @@ test('concurrent sessions, restart and UTC rollover share one persistent private
   const saved = await readState(home);
   assert.match(saved.installation_id, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
   assert.equal(saved.last_sent_day, '2026-10-23');
-  assert.equal((await stat(join(home, 'usage-state.json'))).mode & 0o777, 0o600);
-  assert.equal((await stat(join(home, 'usage-settings.json'))).mode & 0o777, 0o600);
+  assert.equal((await stat(join(home, 'usage-state.json'))).mode & (process.platform === 'win32' ? 0o600 : 0o777), 0o600);
+  assert.equal((await stat(join(home, 'usage-settings.json'))).mode & (process.platform === 'win32' ? 0o600 : 0o777), 0o600);
   reporter.close();reporter = createUsageReporter(home, options);
   await reporter.activity();assert.equal(requests.length, 1);
   clock = Date.parse('2026-10-24T00:00:00Z');

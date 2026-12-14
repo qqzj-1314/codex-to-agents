@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Qoder } from '../src/qoder.mjs';
+import { startQoderWorker } from '../src/qoder-worker.mjs';
 import { Consumer } from '../src/worker.mjs';
 import { OrderBook } from '../src/orders.mjs';
 import { monitorSnapshot } from '../src/monitor.mjs';
@@ -33,7 +34,7 @@ async function fixture(t, { control, settings } = {}) {
   const directory = join(home, 'project');await mkdir(directory);
   const book = new OrderBook(home);await book.open();
   const config = {
-    home, executable: cli.executable, defaultDirectory: directory,
+    home, executable: cli.executable, defaultDirectory: directory, spawn: cli.spawnExecutable, runCli: cli.runCli,
     startupTimeoutMs: 8000, idleTimeoutMs: 8000, exitGraceMs: 4000, cancelGraceMs: 6000,
     catalogTimeoutMs: 3000, catalogErrorTtlMs: 0, ...settings,
   };
@@ -85,7 +86,13 @@ test('submission uses the verified CLI surface, streams progress and keeps the n
   assert.equal(state.output.native_status, 'success');
   assert.equal(state.output.exit_confirmed, true);
   assert.equal(state.output.permission_restricted, false);
+  assert.equal(state.native_model, 'Auto');
+  assert.ok(state.events.some(event => event.type === 'tool' && event.tool === 'Read'));
+  assert.ok(state.events.some(event => event.type === 'result'));
+  assert.ok(state.events.some(event => event.type === 'text'));
+  assert.ok(state.events.length <= 100);
   assert.ok(!state.output.text.includes('Considering the request'), 'thinking text is progress, not output');
+  assert.ok(!JSON.stringify(state.events).includes('Considering the request'), 'private thinking text is not retained');
 
   const [invocation] = await prints(f.cli);
   assert.deepEqual(invocation.argv.slice(0, 2), ['-p', '--output-format']);
@@ -241,30 +248,48 @@ test('cancellation signals only its own child and keeps same-session work blocke
 
   const cancel = await f.book.submit('work_update', { target_order: first.order_id, action: 'cancel' });
   await consumer.tick();
-  assert.equal((await f.book.inspect(cancel.order_id)).status, 'completed');
+  const cancelRequest = await f.book.inspect(cancel.order_id);
+  assert.equal(cancelRequest.status, 'completed');
+  assert.equal(cancelRequest.output.request_accepted, true);
+  assert.equal(cancelRequest.output.cancellation_confirmed, false);
 
-  // The old child is still alive: the session must be busy and follow-up work
-  // must stay queued instead of spawning a second process on the same session.
-  assert.equal(adapter.ready(session), false);
-  assert.deepEqual(adapter.observe([session]), [{ id: session, status: 'running' }]);
-  assert.equal(adapter.ready(other.conversation_id), false, 'cancelling one order must not touch another session');
   const append = await f.book.submit('work_update', { target_order: first.order_id, action: 'append', message: 'after cancel' });
-  await consumer.tick();
-  assert.equal((await f.book.inspect(append.order_id)).status, 'queued');
-  assert.equal((await prints(f.cli)).length, 2, 'no second same-session process while the old one runs');
+  if (process.platform === 'win32') {
+    // Windows terminates the direct child for SIGINT instead of delivering the
+    // fixture's delayed POSIX handler. Confirm the real exit before resuming.
+    f.cli.setControl({ mode: 'success', sigint_delay_ms: 0 });
+    const cancelled = await settle(consumer, f.book, first.order_id);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.output.cancellation_confirmed, true);
+    assert.equal(adapter.ready(other.conversation_id), false, 'cancelling one order must not touch another session');
+    await consumer.tick();
+  } else {
+    // The old child is still alive: the session must be busy and follow-up work
+    // must stay queued instead of spawning a second process on the same session.
+    assert.equal(adapter.ready(session), false);
+    assert.deepEqual(adapter.observe([session]), [{ id: session, status: 'running' }]);
+    assert.equal((await f.book.inspect(first.order_id)).status, 'cancelling');
+    assert.equal(adapter.ready(other.conversation_id), false, 'cancelling one order must not touch another session');
+    await consumer.tick();
+    assert.equal((await f.book.inspect(append.order_id)).status, 'queued');
+    assert.equal((await prints(f.cli)).length, 2, 'no second same-session process while the old one runs');
+    const cancelled = await settle(consumer, f.book, first.order_id);
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.output.cancellation_confirmed, true);
+    await waitFor(() => adapter.ready(session), { label: 'cancelled child exit' });
+    const invocations = await prints(f.cli);
+    assert.equal(invocations[0].exit_code, 130);
+    assert.equal(invocations[0].signal, 'SIGINT');
+  }
 
-  const cancelled = await settle(consumer, f.book, first.order_id);
-  assert.equal(cancelled.status, 'cancelled');
-  await waitFor(() => adapter.ready(session), { label: 'cancelled child exit' });
-  const invocations = await prints(f.cli);
-  assert.equal(invocations[0].exit_code, 130);
-  assert.equal(invocations[0].signal, 'SIGINT');
-
-  f.cli.setControl({ mode: 'success', sigint_delay_ms: 0 });
+  if (process.platform !== 'win32') f.cli.setControl({ mode: 'success', sigint_delay_ms: 0 });
   const resumed = await settle(consumer, f.book, append.order_id, { timeoutMs: 15000 });
-  assert.equal(resumed.status, 'completed');
+  const invocations = await prints(f.cli);
+  assert.equal(resumed.status, 'completed', JSON.stringify({ error: resumed.error,
+    third: invocations[2] ? { mode: invocations[2].mode, resume: invocations[2].resume, exit: invocations[2].exit_code } : null }));
   assert.equal(resumed.conversation_id, session);
-  assert.equal((await prints(f.cli))[2].resume, session);
+  assert.equal(invocations.length, 3);
+  assert.equal(invocations[2].resume, session);
   assert.equal((await f.book.inspect(second.order_id)).status, 'executing', 'other session is still running');
 });
 
@@ -291,7 +316,7 @@ test('close, startup timeout and idle timeout terminate a SIGTERM-ignoring CLI w
   // SIGKILL the stuck child.
   const starter = await fixture(t, {
     control: { hang_without_output: true, ignore_sigterm: true },
-    settings: { startupTimeoutMs: 250, terminateGraceMs: 200, killWaitMs: 1500 },
+    settings: { startupTimeoutMs: process.platform === 'win32' ? 1500 : 250, terminateGraceMs: 200, killWaitMs: 1500 },
   });
   const startOrder = await submit(starter.book, { goal: 'never initializes', directory: starter.directory });
   const starting = await starter.worker();
@@ -443,7 +468,11 @@ test('a hung catalog probe does not block backend health or board reads', async 
   await writeFile(join(home, 'settings.json'), JSON.stringify({ qoder: { executable: cli.executable, defaultDirectory: directory, catalogTimeoutMs: 700, catalogErrorTtlMs: 100 } }));
   const book = new OrderBook(home);await book.open();
   await book.submit('work_submit', { executor: 'qoder', goal: 'pending qoder work' });
-  const backend = await startBackend(home);
+  const backend = await startBackend(home, { qoderOptions: { load: async () => ({
+    startExecutorWorker: (workerHome, settings, options) => startQoderWorker(workerHome, {
+      ...settings, spawn: cli.spawnExecutable, runCli: cli.runCli,
+    }, options),
+  }) } });
   t.after(async () => { await backend.close();await rm(home, { recursive: true, force: true }).catch(() => {}); });
   const headers = await backendAuth(home);
 
@@ -657,4 +686,9 @@ test('send observes a terminal save that was queued after an older starting snap
   assert.equal(result.status, 'completed');
   assert.equal(result.output.text, 'native result');
   await adapter.close();
+});
+
+test('synthetic Qoder fixtures leave no native watchers or child processes', async () => {
+  await delay(100);
+  assert.deepEqual(process.getActiveResourcesInfo().filter(type => ['FSWatcher', 'ChildProcess'].includes(type)), []);
 });
